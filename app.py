@@ -640,7 +640,7 @@ with st.expander("Voir le tableau détaillé"):
 
 # ---------- Rapport PDF ----------
 st.subheader("Rapport PDF à télécharger")
-st.write("Un document de 3 à 4 pages en langage simple : résumé, calendrier d'irrigation, graphiques, conseils et lexique.")
+st.write("Un document d'environ 6 pages en langage simple : résumé, calendrier d'irrigation, graphiques, courbes, conseils et lexique.")
 r1, r2 = st.columns(2)
 rep_title = r1.text_input("Titre du rapport", "Besoins en eau des cultures")
 rep_author = r2.text_input("Auteur ou site (facultatif)")
