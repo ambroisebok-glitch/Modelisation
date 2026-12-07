@@ -1,5 +1,7 @@
-"""Rapport PDF en langage simple : résumé, calendrier, graphiques, conseils, lexique."""
+"""Rapport PDF en langage simple : résumé, calendrier, graphiques, courbes, conseils, lexique."""
 import datetime
+import math
+from itertools import accumulate
 
 from fpdf import FPDF
 
@@ -8,6 +10,7 @@ import cwr
 AB = ["Jan", "Fév", "Mar", "Avr", "Mai", "Jun", "Jul", "Aoû", "Sep", "Oct", "Nov", "Déc"]
 C_BASE, C_FUT, C_HEAD = (31, 111, 139), (183, 121, 31), (225, 236, 240)
 C_OK, C_WARN, C_OFF = (140, 190, 140), (235, 170, 75), (225, 225, 225)
+C_RAIN, C_ETC, C_HOT, C_GREEN = (43, 140, 190), (217, 95, 14), (192, 57, 43), (46, 125, 50)
 
 
 def S(t) -> str:
@@ -19,6 +22,17 @@ def S(t) -> str:
 
 def dfr(d):
     return f"{d.day} {cwr.MONTHS[d.month - 1].lower()}"
+
+
+def nice(v):
+    """Arrondit v vers le haut à une valeur « ronde » (1, 1.2, 1.6, 2, 3, 4, 5, 6, 8, 10)."""
+    if v <= 0:
+        return 1.0
+    e = 10 ** math.floor(math.log10(v))
+    for m in (1, 1.2, 1.6, 2, 3, 4, 5, 6, 8, 10):
+        if v <= m * e * 1.0000001:
+            return m * e
+    return 10 * e
 
 
 class Report(FPDF):
@@ -139,6 +153,89 @@ class Report(FPDF):
         self.set_draw_color(0)
         self.set_y(y0 + h + 14)
 
+    def curves(self, title, how, xs, series, xticks, zero=True, markers=True,
+               vgrid=False, h=34):
+        """Graphique en courbes.
+
+        xs      : positions horizontales (mois 0-11, ou jours depuis le semis)
+        series  : liste de (nom, valeurs, couleur, pointillé)
+        xticks  : liste de (position, étiquette) pour l'axe horizontal
+        """
+        if self.will_page_break(h + 36):
+            self.add_page()
+        self.set_font("Helvetica", "B", 10)
+        self.cell(0, 6, S(title), new_x="LMARGIN", new_y="NEXT")
+        self.set_font("Helvetica", "", 8.5)
+        self.set_text_color(90)
+        self.multi_cell(0, 4.2, S(how), new_x="LMARGIN", new_y="NEXT")
+        self.set_text_color(0)
+
+        x0, y0, w = 28, self.get_y() + 3, 168
+        vals = [v for _, s, _, _ in series for v in s]
+        vmax = max(vals)
+        lo = min(0.0, min(vals)) if zero else math.floor(min(vals))
+        span = nice(vmax - lo) if vmax > lo else 1.0
+        top = lo + span
+        xmin, xmax = xs[0], xs[-1]
+        xspan = (xmax - xmin) or 1
+
+        def px(x):
+            return x0 + (x - xmin) / xspan * w
+
+        def py(v):
+            return y0 + h - h * (v - lo) / span
+
+        fmt = "{:.0f}" if span >= 10 else ("{:.1f}" if span >= 1 else "{:.2f}")
+        self.set_font("Helvetica", "", 7)
+        self.set_draw_color(200)
+        self.set_line_width(0.2)
+        for t in (0, 0.5, 1):
+            v = lo + span * t
+            self.line(x0, py(v), x0 + w, py(v))
+            self.set_xy(x0 - 14, py(v) - 2)
+            self.cell(12, 4, fmt.format(v), align="R")
+        if vgrid:
+            for xv, _ in xticks:
+                self.line(px(xv), y0, px(xv), y0 + h)
+        for xv, lab in xticks:
+            self.set_xy(px(xv) - 8, y0 + h + 1)
+            self.cell(16, 4, S(lab), align="C")
+
+        for _, ys, col, dash in series:
+            self.set_draw_color(*col)
+            self.set_fill_color(*col)
+            self.set_line_width(0.7)
+            if dash:
+                self.set_dash_pattern(dash=1.8, gap=1.2)
+            self.polyline([(px(x), py(v)) for x, v in zip(xs, ys)])
+            if dash:
+                self.set_dash_pattern()
+            if markers:
+                for x, v in zip(xs, ys):
+                    self.rect(px(x) - 0.6, py(v) - 0.6, 1.2, 1.2, style="F")
+        self.set_line_width(0.2)
+
+        ly = y0 + h + 6
+        x = x0
+        self.set_font("Helvetica", "", 8)
+        for name, _, col, dash in series:
+            wt = self.get_string_width(S(name)) + 4
+            if x + 10 + wt > 200:
+                x, ly = x0, ly + 5
+            self.set_draw_color(*col)
+            self.set_line_width(0.7)
+            if dash:
+                self.set_dash_pattern(dash=1.8, gap=1.2)
+            self.line(x, ly + 2.5, x + 8, ly + 2.5)
+            if dash:
+                self.set_dash_pattern()
+            self.set_xy(x + 10, ly)
+            self.cell(wt, 5, S(name))
+            x += 10 + wt + 4
+        self.set_line_width(0.2)
+        self.set_draw_color(0)
+        self.set_y(ly + 9)
+
 
 def facts(base, fut, inp):
     season = base["ETc (mm)"] > 0
@@ -146,6 +243,22 @@ def facts(base, fut, inp):
     start = datetime.date(2026, inp["plant_month"] + 1, inp["plant_day"])
     end = start + datetime.timedelta(days=sum(inp["stages"]) - 1)
     return season, tb, tf, start, end
+
+
+def cycle_curves(base, fut, inp):
+    """Kc et eau consommée (mm/jour) pour chaque jour du cycle, aujourd'hui et futur."""
+    k, s = inp["kc"], inp["stages"]
+    total = sum(s)
+    doy0 = cwr.CUM[inp["plant_month"]] + int(inp["plant_day"]) - 1
+    days, kcs, ea, ef = [], [], [], []
+    for d in range(total):
+        mi = sum(1 for c in cwr.CUM if c <= (doy0 + d) % 365) - 1
+        kc = cwr.kc_at(d, k, s)
+        days.append(d)
+        kcs.append(kc)
+        ea.append(kc * float(base["ETo (mm/j)"].iloc[mi]))
+        ef.append(kc * float(fut["ETo (mm/j)"].iloc[mi]))
+    return days, kcs, ea, ef
 
 
 def interpret(base, fut, inp):
@@ -263,6 +376,87 @@ def build_pdf(inp, clim, base, fut) -> bytes:
              "consommation : quand la pluie est plus basse, il faut irriguer.",
              list(base["Pluie efficace (mm)"]), list(fut["Pluie efficace (mm)"]))
 
+    # ---------- Courbes ----------
+    pdf.add_page()
+    pdf.h1("Les courbes")
+    months = list(range(12))
+    mt = [(i, AB[i]) for i in months]
+    bl = lambda d, c: [float(v) for v in d[c]]  # noqa: E731
+
+    for lab, d, col in (("aujourd'hui", base, C_BASE), ("futur", fut, C_FUT)):
+        pdf.curves(
+            f"Bilan de l'eau : {lab} (mm par mois)",
+            "Quand la courbe orange (eau consommée par la culture) passe au-dessus de la "
+            "courbe bleue (pluie utile), la pluie ne suffit pas : il faut irriguer.",
+            months,
+            [("Eau consommée par la culture", bl(d, "ETc (mm)"), C_ETC, False),
+             ("Pluie utile", bl(d, "Pluie efficace (mm)"), C_RAIN, False)], mt)
+
+    pdf.curves(
+        "Eau à puiser, cumulée sur l'année (mm)",
+        "Total de l'eau à prélever depuis le début de l'année. Plus la courbe monte "
+        "vite, plus la période est exigeante en eau.",
+        months,
+        [("Aujourd'hui", list(accumulate(bl(base, "Besoin brut (mm)"))), C_BASE, False),
+         ("Futur", list(accumulate(bl(fut, "Besoin brut (mm)"))), C_FUT, False)], mt)
+
+    ev_a = [float(v) * n for v, n in zip(base["ETo (mm/j)"], cwr.DAYS)]
+    ev_f = [float(v) * n for v, n in zip(fut["ETo (mm/j)"], cwr.DAYS)]
+    pdf.curves(
+        "Pluie contre évaporation (mm par mois)",
+        "Les mois où l'évaporation (orange) dépasse la pluie (bleu) sont ceux où l'air "
+        "assèche plus qu'il ne pleut. Trait plein = aujourd'hui, pointillé = futur.",
+        months,
+        [("Pluie", bl(base, "Pluie (mm)"), C_RAIN, False),
+         ("Pluie, futur", bl(fut, "Pluie (mm)"), C_RAIN, True),
+         ("Évaporation", ev_a, C_ETC, False),
+         ("Évaporation, futur", ev_f, C_ETC, True)], mt)
+
+    pdf.curves(
+        "Évaporation de référence (mm par jour)",
+        "Plus la valeur est élevée, plus l'air est asséchant ce mois-là.",
+        months,
+        [("Aujourd'hui", bl(base, "ETo (mm/j)"), C_BASE, False),
+         ("Futur", bl(fut, "ETo (mm/j)"), C_FUT, False)], mt, zero=False)
+
+    tmin = [float(v) for v in clim[cwr.COLS[0]]]
+    tmax = [float(v) for v in clim[cwr.COLS[1]]]
+    dt = float(inp["d_t"])
+    pdf.curves(
+        "Températures (°C)",
+        "Températures mensuelles minimale et maximale. Trait plein = climat de départ, "
+        "pointillé = climat avec la hausse de température du scénario.",
+        months,
+        [("Max", tmax, C_HOT, False), ("Min", tmin, C_BASE, False),
+         ("Max, futur", [v + dt for v in tmax], C_HOT, True),
+         ("Min, futur", [v + dt for v in tmin], C_BASE, True)], mt, zero=False)
+
+    days, kcs, eta, etf = cycle_curves(base, fut, inp)
+    st = inp["stages"]
+    last = len(days) - 1
+    bounds = [0, st[0], st[0] + st[1], st[0] + st[1] + st[2], last]
+    ct = [(min(b, last), str(min(b, last))) for b in bounds]
+    pdf.curves(
+        "Coefficient de la culture (Kc) au fil du cycle",
+        "Le Kc traduit les besoins de la plante : faible au semis, maximal à pleine "
+        "croissance, puis il redescend. L'axe compte les jours depuis le semis ; les "
+        "traits verticaux séparent les 4 stades.",
+        days, [("Kc", kcs, C_GREEN, False)], ct, markers=False, vgrid=True)
+
+    pdf.curves(
+        "Eau consommée par la culture, jour par jour (mm par jour)",
+        "Besoin quotidien de la culture selon son âge et le climat du mois.",
+        days, [("Aujourd'hui", eta, C_BASE, False), ("Futur", etf, C_FUT, False)], ct,
+        markers=False, vgrid=True)
+
+    pdf.curves(
+        "Eau consommée cumulée sur le cycle (mm)",
+        "Total de l'eau consommée par la culture depuis le semis jusqu'à la récolte.",
+        days, [("Aujourd'hui", list(accumulate(eta)), C_BASE, False),
+               ("Futur", list(accumulate(etf)), C_FUT, False)], ct,
+        markers=False, vgrid=True)
+
+    pdf.add_page()
     pdf.h1("Les données utilisées")
     k, s = inp["kc"], inp["stages"]
     pdf.table(["Paramètre", "Valeur"], [
@@ -310,7 +504,9 @@ def build_pdf(inp, clim, base, fut) -> bytes:
               "Eau consommée par la culture (ETc) : cette évaporation ajustée à la culture.",
               "Pluie utile (pluie efficace) : part de la pluie que la plante peut utiliser.",
               "À apporter (besoin net) : ce qui manque après la pluie utile.",
-              "À puiser (besoin brut) : à apporter, majoré des pertes du système d'irrigation."):
+              "À puiser (besoin brut) : à apporter, majoré des pertes du système d'irrigation.",
+              "Kc (coefficient cultural) : rapport entre l'eau que la culture consomme et "
+              "l'évaporation de référence ; il change avec l'âge de la plante."):
         pdf.bullet(t)
 
     pdf.h1("À savoir avant de s'appuyer sur ces résultats")
