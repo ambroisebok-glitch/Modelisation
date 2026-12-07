@@ -19,10 +19,21 @@ COLS = ["T min (°C)", "T max (°C)", "HR (%)", "Vent (km/j)",
 # Kc ini, Kc mi-saison, Kc fin, durées (j) : initial, développement, mi-saison, fin
 CROPS = {
     "Maïs": dict(kc=(0.30, 1.20, 0.60), stages=(25, 40, 45, 30)),
-    "Haricot": dict(kc=(0.40, 1.15, 0.35), stages=(20, 30, 40, 20)),
-    "Tomate": dict(kc=(0.60, 1.15, 0.80), stages=(30, 40, 40, 25)),
-    "Riz": dict(kc=(1.05, 1.20, 0.90), stages=(30, 30, 60, 30)),
+    "Haricot sec": dict(kc=(0.40, 1.15, 0.35), stages=(20, 30, 40, 20)),
+    "Soja": dict(kc=(0.40, 1.15, 0.50), stages=(15, 15, 40, 15)),
     "Arachide": dict(kc=(0.40, 1.15, 0.60), stages=(25, 35, 45, 25)),
+    "Sorgho": dict(kc=(0.30, 1.00, 0.55), stages=(20, 35, 40, 30)),
+    "Tournesol": dict(kc=(0.35, 1.15, 0.35), stages=(25, 35, 45, 25)),
+    "Blé de printemps": dict(kc=(0.30, 1.15, 0.25), stages=(20, 25, 60, 30)),
+    "Riz": dict(kc=(1.05, 1.20, 0.90), stages=(30, 30, 60, 30)),
+    "Coton": dict(kc=(0.35, 1.20, 0.70), stages=(30, 50, 60, 55)),
+    "Pomme de terre": dict(kc=(0.50, 1.15, 0.75), stages=(25, 30, 45, 30)),
+    "Patate douce": dict(kc=(0.50, 1.15, 0.65), stages=(20, 30, 60, 40)),
+    "Tomate": dict(kc=(0.60, 1.15, 0.80), stages=(30, 40, 40, 25)),
+    "Oignon sec": dict(kc=(0.70, 1.05, 0.75), stages=(15, 25, 70, 40)),
+    "Chou": dict(kc=(0.70, 1.05, 0.95), stages=(40, 60, 50, 15)),
+    "Poivron": dict(kc=(0.60, 1.05, 0.90), stages=(25, 35, 40, 20)),
+    "Concombre": dict(kc=(0.60, 1.00, 0.75), stages=(20, 30, 40, 15)),
 }
 
 # Valeurs d'exemple approximatives (plateau du Malawi central)
