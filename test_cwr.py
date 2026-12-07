@@ -80,3 +80,17 @@ def test_power_parsing(monkeypatch):
     assert df.shape == (12, 6)
     assert abs(df.iloc[0]["Vent (km/j)"] - 172.8) < 0.1
     assert abs(df.iloc[0]["Pluie (mm)"] - 124.0) < 0.1
+
+
+def test_pdf_report():
+    import report
+    c = cwr.CROPS["Maïs"]
+    clim = cwr.example_climate()
+    args = dict(climate=clim, lat=-14, alt=1100, kc=c["kc"], stages=c["stages"],
+                plant_month=10, plant_day=15)
+    base, fut = cwr.compute(**args), cwr.compute(**args, d_temp=2, d_rain_pct=-10)
+    inp = dict(lat=-14, lon=33.8, alt=1100, crop="Maïs", kc=c["kc"], stages=c["stages"],
+               plant_month=10, plant_day=15, eff=60, d_t=2, d_p=-10,
+               title="Test é°−", author="")
+    data = report.build_pdf(inp, clim, base, fut)
+    assert data[:4] == b"%PDF" and len(data) > 5000
