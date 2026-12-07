@@ -2,6 +2,7 @@
 import datetime
 import io
 
+import altair as alt
 import pandas as pd
 import streamlit as st
 
@@ -29,6 +30,15 @@ LAB = {"ETo (mm/j)": "Évaporation de référence (mm/j)",
        "Pluie (mm)": "Pluie (mm)", "Pluie efficace (mm)": "Pluie utile (mm)",
        "Besoin net (mm)": "Eau à apporter, nette (mm)",
        "Besoin brut (mm)": "Eau à prélever, brute (mm)"}
+
+AB = ["Jan", "Fév", "Mar", "Avr", "Mai", "Jun",
+      "Jul", "Aoû", "Sep", "Oct", "Nov", "Déc"]
+NOW, FUT = "Aujourd'hui", "Futur"
+C_NOW, C_FUT, C_RAIN, C_ETC, C_HOT = "#1f6f8b", "#b7791f", "#2b8cbe", "#d95f0e", "#c0392b"
+SC = alt.Scale(domain=[NOW, FUT], range=[C_NOW, C_FUT])
+RENAME = {"ETo (mm/j)": "ETo", "ETc (mm)": "ETc", "Pluie (mm)": "Pluie",
+          "Pluie efficace (mm)": "PluieUtile", "Besoin net (mm)": "Net",
+          "Besoin brut (mm)": "Brut"}
 
 
 # ---------- État et callbacks ----------
@@ -140,8 +150,8 @@ with st.sidebar:
                               step=0.01, format="%.4f")
         lon = st.number_input("Longitude (°)", -180.0, 180.0, key="lon",
                               step=0.01, format="%.4f")
-        alt = st.number_input("Altitude (m)", -400.0, 6000.0, key="alt", step=10.0,
-                              help="Trouvée automatiquement avec la recherche ou le GPS.")
+        alt_m = st.number_input("Altitude (m)", -400.0, 6000.0, key="alt", step=10.0,
+                                help="Trouvée automatiquement avec la recherche ou le GPS.")
 
     st.header("2. Quelle culture ?")
     st.selectbox("Culture", list(cwr.CROPS), key="crop", on_change=load_crop)
@@ -179,6 +189,8 @@ with st.sidebar:
         d_t = st.slider("Hausse de température (°C)", 0.0, 6.0, key="d_t", step=0.1)
         d_p = st.slider("Variation des pluies (%)", -40, 40, key="d_p")
     st.caption("Scénarios illustratifs, pas des prévisions pour votre site.")
+
+alt_ = alt_m  # altitude (évite le conflit de nom avec la bibliothèque altair)
 
 # ---------- Climat ----------
 st.subheader("Climat de la zone")
@@ -235,11 +247,11 @@ if problems:
     st.stop()
 
 # ---------- Calculs ----------
-args = dict(climate=clim, lat=lat, alt=alt, kc=(k1, k2, k3), stages=(l1, l2, l3, l4),
+args = dict(climate=clim, lat=lat, alt=alt_, kc=(k1, k2, k3), stages=(l1, l2, l3, l4),
             plant_month=pm, plant_day=int(pd_), efficiency=eff / 100)
 base = cwr.compute(**args)
 fut = cwr.compute(**args, d_temp=d_t, d_rain_pct=d_p)
-inp = dict(lat=lat, lon=lon, alt=alt, crop=st.session_state["crop"], kc=(k1, k2, k3),
+inp = dict(lat=lat, lon=lon, alt=alt_, crop=st.session_state["crop"], kc=(k1, k2, k3),
            stages=(l1, l2, l3, l4), plant_month=pm, plant_day=int(pd_), eff=eff,
            d_t=d_t, d_p=d_p)
 season = base["ETc (mm)"] > 0
@@ -279,27 +291,347 @@ m[1].metric("Eau consommée par la culture, futur", f"{tf['ETc (mm)']:.0f} mm",
 m[2].metric("Eau à prélever, aujourd'hui", f"{gb:.0f} mm")
 m[3].metric("Eau à prélever, futur", f"{gf:.0f} mm", change(gb, gf), delta_color="inverse")
 
-st.subheader("Mois par mois")
+# =====================================================================
+# GRAPHIQUES (style ggplot2 / R)
+# =====================================================================
+st.header("Graphiques")
+st.caption("Passez la souris sur un graphique pour lire les valeurs. "
+           "Bleu = aujourd'hui, orange = futur.")
 
 
-def pair(col):
-    return pd.DataFrame({"Aujourd'hui": base[col], "Futur": fut[col]}).reindex(cwr.MONTHS)
+def gg(chart, title="", h=300):
+    """Applique un thème proche de ggplot2 (theme_minimal)."""
+    return (chart.properties(height=h, title=title)
+            .configure(background="white")
+            .configure_view(strokeWidth=0)
+            .configure_axis(gridColor="#e5e5e5", domainColor="#888", tickColor="#888",
+                            labelColor="#333", titleColor="#333",
+                            labelFontSize=11, titleFontSize=12)
+            .configure_title(fontSize=14, anchor="start", color="#222")
+            .configure_legend(orient="top", title=None, labelColor="#333",
+                              labelFontSize=12))
 
 
-t1, t2, t3 = st.tabs(["Eau à apporter", "Eau consommée et pluie utile",
-                      "Évaporation de référence"])
-colors = ["#1f6f8b", "#b7791f"]
-t1.caption("Eau manquante après la pluie utile, en mm par mois. Les mois à 0 n'ont pas besoin d'irrigation.")
-t1.bar_chart(pair("Besoin net (mm)"), color=colors)
-t2.caption("Eau consommée par la culture (mm par mois), puis pluie utile (mm par mois).")
-t2.bar_chart(pair("ETc (mm)"), color=colors)
-t2.bar_chart(pair("Pluie efficace (mm)"), color=colors)
-t3.caption("Évaporation de référence en mm par jour : plus elle est élevée, plus l'air est asséchant.")
-t3.line_chart(pair("ETo (mm/j)"), color=colors)
+def show(container, chart):
+    container.altair_chart(chart, width="stretch", theme=None)
+
+
+def tidy():
+    parts = []
+    for name, d in ((NOW, base), (FUT, fut)):
+        x = d.rename(columns=RENAME).copy()
+        x.index = AB
+        x.index.name = "Mois"
+        x = x.reset_index()
+        x["Scénario"] = name
+        parts.append(x)
+    return pd.concat(parts, ignore_index=True)
+
+
+T = tidy()
+X_MOIS = alt.X("Mois:O", sort=AB, title=None, axis=alt.Axis(labelAngle=0))
+COL_SC = alt.Color("Scénario:N", scale=SC)
+
+cl = clim[cwr.COLS].copy().reset_index(drop=True)
+cl.columns = ["Tmin", "Tmax", "HR", "Vent", "Soleil", "Pluie"]
+cl["Mois"] = AB
+cl["Tmoy"] = (cl["Tmin"] + cl["Tmax"]) / 2
+cl["EToJ"] = base["ETo (mm/j)"].values
+
+
+def bars_grouped(col, ytitle, title):
+    ch = alt.Chart(T).mark_bar().encode(
+        x=alt.X("Mois:N", sort=AB, title=None, axis=alt.Axis(labelAngle=0)),
+        xOffset="Scénario:N",
+        y=alt.Y(f"{col}:Q", title=ytitle),
+        color=COL_SC,
+        tooltip=["Mois", "Scénario", alt.Tooltip(f"{col}:Q", format=".1f")])
+    return gg(ch, title)
+
+
+def lines_sc(col, ytitle, title, zero=True):
+    ch = alt.Chart(T).mark_line(strokeWidth=2.5, point=True).encode(
+        x=X_MOIS,
+        y=alt.Y(f"{col}:Q", title=ytitle, scale=alt.Scale(zero=zero)),
+        color=COL_SC,
+        strokeDash=alt.StrokeDash("Scénario:N", legend=None, scale=alt.Scale(
+            domain=[NOW, FUT], range=[[1, 0], [6, 3]])),
+        tooltip=["Mois", "Scénario", alt.Tooltip(f"{col}:Q", format=".1f")])
+    return gg(ch, title)
+
+
+def donut(tot, title):
+    etc, net, brut = tot["ETc (mm)"], tot["Besoin net (mm)"], tot["Besoin brut (mm)"]
+    df = pd.DataFrame({"Part": ["Couvert par la pluie", "À apporter (net)",
+                                "Pertes du système"],
+                       "mm": [max(etc - net, 0), net, max(brut - net, 0)]})
+    ch = alt.Chart(df).mark_arc(innerRadius=55).encode(
+        theta="mm:Q",
+        color=alt.Color("Part:N", scale=alt.Scale(
+            domain=["Couvert par la pluie", "À apporter (net)", "Pertes du système"],
+            range=[C_RAIN, C_FUT, "#bdbdbd"])),
+        tooltip=["Part", alt.Tooltip("mm:Q", format=".0f")])
+    return gg(ch, title, 280)
+
+
+def bilan(name):
+    d = T[T["Scénario"] == name]
+    dl = d.melt("Mois", value_vars=["PluieUtile", "ETc"], var_name="Variable",
+                value_name="mm")
+    dl["Variable"] = dl["Variable"].map({"PluieUtile": "Pluie utile",
+                                         "ETc": "Eau consommée"})
+    col = alt.Color("Variable:N", scale=alt.Scale(
+        domain=["Pluie utile", "Eau consommée"], range=[C_RAIN, C_ETC]))
+    enc = dict(x=X_MOIS, y=alt.Y("mm:Q", title="mm par mois"), color=col,
+               tooltip=["Mois", "Variable", alt.Tooltip("mm:Q", format=".0f")])
+    a = (alt.Chart(dl).transform_filter(alt.datum.Variable == "Pluie utile")
+         .mark_area(opacity=0.35, line=True).encode(**enc))
+    ln = (alt.Chart(dl).transform_filter(alt.datum.Variable == "Eau consommée")
+          .mark_line(strokeWidth=3, point=True).encode(**enc))
+    return gg(alt.layer(a, ln), f"Bilan hydrique : {name.lower()}")
+
+
+tab_names = ["Eau à apporter", "Bilan hydrique", "Cycle de la culture", "Climat",
+             "Scénarios et irrigation"]
+tA, tB, tC, tD, tE = st.tabs(tab_names)
+
+# ---------- A. Eau à apporter ----------
+with tA:
+    a, b = st.columns(2)
+    show(a, bars_grouped("Net", "mm par mois", "Eau à apporter chaque mois"))
+    diff = pd.DataFrame({"Mois": AB, "Écart": (fut["Besoin net (mm)"].values
+                                               - base["Besoin net (mm)"].values)})
+    ch = alt.Chart(diff).mark_bar().encode(
+        x=alt.X("Mois:N", sort=AB, title=None, axis=alt.Axis(labelAngle=0)),
+        y=alt.Y("Écart:Q", title="mm par mois (futur - aujourd'hui)"),
+        color=alt.condition(alt.datum["Écart"] > 0, alt.value(C_FUT), alt.value(C_NOW)),
+        tooltip=["Mois", alt.Tooltip("Écart:Q", format="+.1f")])
+    show(b, gg(ch, "Écart du futur par rapport à aujourd'hui"))
+
+    a, b = st.columns(2)
+    cum = T.copy()
+    cum["Cumul"] = cum.groupby("Scénario")["Brut"].cumsum()
+    ch = alt.Chart(cum).mark_line(strokeWidth=2.5, point=True).encode(
+        x=X_MOIS, y=alt.Y("Cumul:Q", title="mm cumulés"), color=COL_SC,
+        tooltip=["Mois", "Scénario", alt.Tooltip("Cumul:Q", format=".0f")])
+    show(a, gg(ch, "Eau à prélever : total cumulé sur l'année"))
+    show(b, bars_grouped("Brut", "mm par mois", "Eau à prélever chaque mois (avec pertes)"))
+
+    a, b = st.columns(2)
+    if tb["ETc (mm)"] > 0:
+        show(a, donut(tb, "D'où vient l'eau ? Aujourd'hui"))
+        show(b, donut(tf, "D'où vient l'eau ? Futur"))
+    else:
+        st.info("Aucune culture en place dans ce calendrier.")
+
+# ---------- B. Bilan hydrique ----------
+with tB:
+    a, b = st.columns(2)
+    show(a, bilan(NOW))
+    show(b, bilan(FUT))
+    st.caption("Quand la ligne orange (eau consommée) passe au-dessus de l'aire bleue "
+               "(pluie utile), la pluie ne suffit pas : il faut irriguer.")
+    a, b = st.columns(2)
+    show(a, bars_grouped("ETc", "mm par mois", "Eau consommée par la culture"))
+    show(b, bars_grouped("PluieUtile", "mm par mois", "Pluie utile"))
+
+# ---------- C. Cycle de la culture ----------
+with tC:
+    total = l1 + l2 + l3 + l4
+    plant_doy = cwr.CUM[pm] + int(pd_) - 1
+    rows = []
+    for d in range(total):
+        doy = (plant_doy + d) % 365
+        mi = sum(1 for c in cwr.CUM if c <= doy) - 1
+        kc_ = cwr.kc_at(d, (k1, k2, k3), (l1, l2, l3, l4))
+        rows.append({"Jour": d, "Kc": kc_,
+                     NOW: kc_ * base["ETo (mm/j)"].iloc[mi],
+                     FUT: kc_ * fut["ETo (mm/j)"].iloc[mi]})
+    cy = pd.DataFrame(rows)
+    ends = [l1, l1 + l2, l1 + l2 + l3, total]
+    bands = pd.DataFrame({"Stade": ["Initial", "Développement", "Pleine croissance",
+                                    "Fin de cycle"],
+                          "Début": [0] + ends[:-1], "Fin": ends})
+    band_color = alt.Color("Stade:N", scale=alt.Scale(
+        domain=list(bands["Stade"]),
+        range=["#a5d6a7", "#81c784", "#43a047", "#d7b377"]))
+    rect = alt.Chart(bands).mark_rect(opacity=0.25).encode(
+        x=alt.X("Début:Q", title="Jours après le semis"), x2="Fin:Q", color=band_color)
+
+    a, b = st.columns(2)
+    kc_line = alt.Chart(cy).mark_line(strokeWidth=3, color="#2e7d32").encode(
+        x=alt.X("Jour:Q", title="Jours après le semis"),
+        y=alt.Y("Kc:Q", title="Kc", scale=alt.Scale(zero=True)),
+        tooltip=["Jour", alt.Tooltip("Kc:Q", format=".2f")])
+    show(a, gg(alt.layer(rect, kc_line), "Coefficient cultural (Kc) selon l'âge de la culture"))
+
+    cyl = cy.melt("Jour", value_vars=[NOW, FUT], var_name="Scénario", value_name="ETc_j")
+    cyl["ETc_cum"] = cyl.groupby("Scénario")["ETc_j"].cumsum()
+    ch = alt.Chart(cyl).mark_line(strokeWidth=2.5).encode(
+        x=alt.X("Jour:Q", title="Jours après le semis"),
+        y=alt.Y("ETc_j:Q", title="mm par jour"), color=COL_SC,
+        tooltip=["Jour", "Scénario", alt.Tooltip("ETc_j:Q", format=".2f")])
+    show(b, gg(alt.layer(rect, ch), "Eau consommée par la culture, jour par jour"))
+
+    a, b = st.columns(2)
+    ch = alt.Chart(cyl).mark_area(opacity=0.25, line=True).encode(
+        x=alt.X("Jour:Q", title="Jours après le semis"),
+        y=alt.Y("ETc_cum:Q", title="mm cumulés", stack=None), color=COL_SC,
+        tooltip=["Jour", "Scénario", alt.Tooltip("ETc_cum:Q", format=".0f")])
+    show(a, gg(ch, "Eau consommée cumulée sur le cycle"))
+    show(b, bars_grouped("ETc", "mm par mois", "Eau consommée par la culture, par mois"))
+
+# ---------- D. Climat ----------
+with tD:
+    a, b = st.columns(2)
+    clf = cl.assign(Tmin=cl["Tmin"] + d_t, Tmax=cl["Tmax"] + d_t)
+    ysc = alt.Scale(zero=False)
+    band = alt.Chart(cl).mark_area(opacity=0.2, color=C_NOW).encode(
+        x=X_MOIS, y=alt.Y("Tmin:Q", title="°C", scale=ysc), y2="Tmax:Q")
+    tmax = alt.Chart(cl).mark_line(color=C_HOT, strokeWidth=2.5, point=True).encode(
+        x=X_MOIS, y=alt.Y("Tmax:Q", title="°C", scale=ysc),
+        tooltip=["Mois", alt.Tooltip("Tmax:Q", format=".1f")])
+    tmin = alt.Chart(cl).mark_line(color=C_NOW, strokeWidth=2.5, point=True).encode(
+        x=X_MOIS, y=alt.Y("Tmin:Q", title="°C", scale=ysc),
+        tooltip=["Mois", alt.Tooltip("Tmin:Q", format=".1f")])
+    fmax = alt.Chart(clf).mark_line(color=C_HOT, strokeDash=[6, 3], strokeWidth=2).encode(
+        x=X_MOIS, y=alt.Y("Tmax:Q", title="°C", scale=ysc))
+    fmin = alt.Chart(clf).mark_line(color=C_NOW, strokeDash=[6, 3], strokeWidth=2).encode(
+        x=X_MOIS, y=alt.Y("Tmin:Q", title="°C", scale=ysc))
+    show(a, gg(alt.layer(band, tmax, tmin, fmax, fmin),
+               "Températures (trait plein = aujourd'hui, pointillé = futur)"))
+
+    om = cl[["Mois", "Pluie"]].copy()
+    om["EToA"] = base["ETo (mm/j)"].values * cwr.DAYS
+    om["EToF"] = fut["ETo (mm/j)"].values * cwr.DAYS
+    bars = alt.Chart(om).mark_bar(color=C_RAIN, opacity=0.6).encode(
+        x=X_MOIS, y=alt.Y("Pluie:Q", title="mm par mois"),
+        tooltip=["Mois", alt.Tooltip("Pluie:Q", format=".0f")])
+    la = alt.Chart(om).mark_line(color=C_ETC, strokeWidth=3, point=True).encode(
+        x=X_MOIS, y=alt.Y("EToA:Q", title="mm par mois"),
+        tooltip=["Mois", alt.Tooltip("EToA:Q", format=".0f")])
+    lf = alt.Chart(om).mark_line(color=C_HOT, strokeWidth=2.5, strokeDash=[6, 3]).encode(
+        x=X_MOIS, y=alt.Y("EToF:Q", title="mm par mois"))
+    show(b, gg(alt.layer(bars, la, lf),
+               "Pluie (barres) contre évaporation (orange = aujourd'hui, rouge = futur)"))
+
+    a, b = st.columns(2)
+    show(a, lines_sc("ETo", "mm par jour", "Évaporation de référence (ETo)", zero=False))
+    pl = alt.Chart(cl).mark_bar(color=C_RAIN).encode(
+        x=X_MOIS, y=alt.Y("Pluie:Q", title="mm par mois"),
+        tooltip=["Mois", alt.Tooltip("Pluie:Q", format=".0f")])
+    show(b, gg(pl, "Pluie mensuelle (climat de départ)"))
+
+    c1_, c2_, c3_ = st.columns(3)
+    for cont, field, ttl, unit, colr in (
+            (c1_, "HR", "Humidité de l'air", "%", "#6a51a3"),
+            (c2_, "Vent", "Vent", "km par jour", "#636363"),
+            (c3_, "Soleil", "Insolation", "heures par jour", "#e6a100")):
+        ch = alt.Chart(cl).mark_line(color=colr, strokeWidth=2.5, point=True).encode(
+            x=X_MOIS, y=alt.Y(f"{field}:Q", title=unit, scale=alt.Scale(zero=False)),
+            tooltip=["Mois", alt.Tooltip(f"{field}:Q", format=".1f")])
+        show(cont, gg(ch, ttl, 240))
+
+    a, b = st.columns(2)
+    sc_pts = alt.Chart(cl).mark_point(filled=True, size=90, color=C_ETC).encode(
+        x=alt.X("Tmoy:Q", title="Température moyenne (°C)", scale=alt.Scale(zero=False)),
+        y=alt.Y("EToJ:Q", title="ETo (mm par jour)", scale=alt.Scale(zero=False)),
+        tooltip=["Mois", alt.Tooltip("Tmoy:Q", format=".1f"), alt.Tooltip("EToJ:Q", format=".1f")])
+    sc_txt = alt.Chart(cl).mark_text(dy=-12, fontSize=11).encode(
+        x="Tmoy:Q", y="EToJ:Q", text="Mois:N")
+    show(a, gg(alt.layer(sc_pts, sc_txt), "Évaporation selon la température"))
+    hm_cl = cl.melt("Mois", value_vars=["Tmax", "Tmin"], var_name="Mesure", value_name="°C")
+    ch = alt.Chart(hm_cl).mark_rect().encode(
+        x=X_MOIS, y=alt.Y("Mesure:N", title=None),
+        color=alt.Color("°C:Q", scale=alt.Scale(scheme="redyellowblue", reverse=True),
+                        legend=alt.Legend(orient="right", title="°C")),
+        tooltip=["Mois", "Mesure", alt.Tooltip("°C:Q", format=".1f")])
+    txt = alt.Chart(hm_cl).mark_text(fontSize=11).encode(
+        x=X_MOIS, y="Mesure:N", text=alt.Text("°C:Q", format=".0f"))
+    show(b, gg(alt.layer(ch, txt), "Carte de chaleur des températures", 140))
+
+# ---------- E. Scénarios et irrigation ----------
+with tE:
+    TS = [0, 1, 2, 3, 4, 5, 6]
+    PS = [-40, -30, -20, -10, 0, 10, 20, 30, 40]
+    srows = []
+    for ti in TS:
+        for pj in PS:
+            r = cwr.compute(**args, d_temp=float(ti), d_rain_pct=float(pj))
+            srows.append({"Hausse": ti, "Pluie": pj,
+                          "Brut": float(r.loc[season.values, "Besoin brut (mm)"].sum())})
+    sens = pd.DataFrame(srows)
+    mid = (sens["Brut"].min() + sens["Brut"].max()) / 2
+
+    a, b = st.columns(2)
+    hm = alt.Chart(sens).mark_rect().encode(
+        x=alt.X("Pluie:O", title="Variation des pluies (%)"),
+        y=alt.Y("Hausse:O", sort="descending", title="Hausse de température (°C)"),
+        color=alt.Color("Brut:Q", scale=alt.Scale(scheme="yelloworangered"),
+                        legend=alt.Legend(orient="right", title="mm")),
+        tooltip=["Hausse", "Pluie", alt.Tooltip("Brut:Q", format=".0f")])
+    tx = alt.Chart(sens).mark_text(fontSize=11).encode(
+        x="Pluie:O", y=alt.Y("Hausse:O", sort="descending"),
+        text=alt.Text("Brut:Q", format=".0f"),
+        color=alt.condition(alt.datum.Brut > mid, alt.value("white"), alt.value("black")))
+    show(a, gg(alt.layer(hm, tx), "Eau à prélever (mm) selon le climat futur", 340))
+
+    sl = sens[sens["Pluie"].isin([-20, 0, 20])].copy()
+    sl["Pluies"] = sl["Pluie"].map(lambda v: f"{v:+d} % de pluie")
+    ch = alt.Chart(sl).mark_line(strokeWidth=2.5, point=True).encode(
+        x=alt.X("Hausse:Q", title="Hausse de température (°C)"),
+        y=alt.Y("Brut:Q", title="Eau à prélever (mm)"),
+        color=alt.Color("Pluies:N", scale=alt.Scale(scheme="set1")),
+        tooltip=["Pluies", "Hausse", alt.Tooltip("Brut:Q", format=".0f")])
+    show(b, gg(ch, "Effet de la chaleur, pour trois niveaux de pluie", 340))
+
+    a, b = st.columns(2)
+    sysrows = []
+    for nm, ef in SYSTEMS.items():
+        short = nm.split(" (")[0]
+        sysrows.append({"Système": short, "Scénario": NOW,
+                        "mm": tb["Besoin net (mm)"] / (ef / 100)})
+        sysrows.append({"Système": short, "Scénario": FUT,
+                        "mm": tf["Besoin net (mm)"] / (ef / 100)})
+    sysdf = pd.DataFrame(sysrows)
+    order = [nm.split(" (")[0] for nm in SYSTEMS]
+    ch = alt.Chart(sysdf).mark_bar().encode(
+        y=alt.Y("Système:N", sort=order, title=None, axis=alt.Axis(labelLimit=260)),
+        yOffset="Scénario:N",
+        x=alt.X("mm:Q", title="Eau à prélever (mm)"), color=COL_SC,
+        tooltip=["Système", "Scénario", alt.Tooltip("mm:Q", format=".0f")])
+    show(a, gg(ch, "Eau à prélever selon le système d'irrigation", 300))
+
+    effs = list(range(30, 101, 10))
+    erows = []
+    for ef in effs:
+        erows.append({"Efficacité": ef, "Scénario": NOW,
+                      "mm": tb["Besoin net (mm)"] / (ef / 100)})
+        erows.append({"Efficacité": ef, "Scénario": FUT,
+                      "mm": tf["Besoin net (mm)"] / (ef / 100)})
+    ch = alt.Chart(pd.DataFrame(erows)).mark_line(strokeWidth=2.5, point=True).encode(
+        x=alt.X("Efficacité:Q", title="Efficacité d'irrigation (%)"),
+        y=alt.Y("mm:Q", title="Eau à prélever (mm)"), color=COL_SC,
+        tooltip=["Efficacité", "Scénario", alt.Tooltip("mm:Q", format=".0f")])
+    show(b, gg(ch, "Gagner en efficacité réduit le prélèvement", 300))
+
+    cal = T[["Mois", "Scénario", "Net"]]
+    ch = alt.Chart(cal).mark_rect().encode(
+        x=X_MOIS, y=alt.Y("Scénario:N", title=None, sort=[NOW, FUT]),
+        color=alt.Color("Net:Q", scale=alt.Scale(scheme="yelloworangered"),
+                        legend=alt.Legend(orient="right", title="mm")),
+        tooltip=["Mois", "Scénario", alt.Tooltip("Net:Q", format=".0f")])
+    tx = alt.Chart(cal).mark_text(fontSize=11).encode(
+        x=X_MOIS, y=alt.Y("Scénario:N", sort=[NOW, FUT]),
+        text=alt.Text("Net:Q", format=".0f"),
+        color=alt.condition(alt.datum.Net > max(cal["Net"].max() / 2, 1e-9),
+                            alt.value("white"), alt.value("black")))
+    st.altair_chart(gg(alt.layer(ch, tx), "Calendrier d'irrigation : eau à apporter (mm)", 120),
+                    width="stretch", theme=None)
 
 with st.expander("Voir le tableau détaillé"):
-    detail = pd.concat({"Aujourd'hui": base.rename(columns=LAB),
-                        "Futur": fut.rename(columns=LAB)}, axis=1)
+    detail = pd.concat({NOW: base.rename(columns=LAB),
+                        FUT: fut.rename(columns=LAB)}, axis=1)
     st.dataframe(detail.style.format("{:.1f}"), width="stretch")
     buf = io.StringIO()
     detail.to_csv(buf)
