@@ -1,4 +1,5 @@
 """Application Streamlit : besoins en eau des cultures sous scénario climatique."""
+import datetime
 import io
 
 import pandas as pd
@@ -53,6 +54,7 @@ def apply_position(la, lo, gps_alt=None):
     else:
         st.session_state["geo_msg"] = ("Position enregistrée, mais l'altitude n'a pas pu être "
                                        "trouvée : indiquez-la dans « Coordonnées ».")
+    fill_from_power()  # le climat du lieu est chargé automatiquement
 
 
 def fill_from_power():
@@ -143,9 +145,11 @@ with st.sidebar:
 
     st.header("2. Quelle culture ?")
     st.selectbox("Culture", list(cwr.CROPS), key="crop", on_change=load_crop)
-    pm = st.selectbox("Mois de semis", range(12), index=10,
-                      format_func=lambda i: cwr.MONTHS[i])
-    pd_ = st.number_input("Jour de semis", 1, cwr.DAYS[pm], min(15, cwr.DAYS[pm]))
+    sow = st.date_input("Date de semis", value=datetime.date(2026, 11, 15),
+                        min_value=datetime.date(2026, 1, 1),
+                        max_value=datetime.date(2026, 12, 31), format="DD/MM/YYYY",
+                        help="Seuls le jour et le mois comptent, pas l'année.")
+    pm, pd_ = sow.month - 1, sow.day
     with st.expander("Réglages avancés de la culture"):
         st.caption("Préréglés pour la culture choisie. Modifiez-les seulement si vous "
                    "connaissez vos variétés.")
@@ -179,11 +183,11 @@ with st.sidebar:
 # ---------- Climat ----------
 st.subheader("Climat de la zone")
 if st.session_state["clim_src"] == "exemple":
-    st.warning("Vous utilisez des données d'exemple (Malawi central). Pour votre site, "
-               "cliquez sur le bouton ci-dessous, ou importez vos propres mesures.")
+    st.warning("Vous utilisez des données d'exemple (Malawi central). Choisissez votre lieu à "
+               "gauche (le climat se charge tout seul), ou importez vos propres mesures.")
 else:
     st.success(f"Données climatiques : {st.session_state['clim_src']}.")
-st.button("Remplir le climat depuis NASA POWER (position choisie à gauche)",
+st.button("Recharger le climat du lieu (NASA POWER)",
           on_click=fill_from_power, type="primary")
 if "power_msg" in st.session_state:
     kind, txt = st.session_state["power_msg"]
@@ -235,6 +239,9 @@ args = dict(climate=clim, lat=lat, alt=alt, kc=(k1, k2, k3), stages=(l1, l2, l3,
             plant_month=pm, plant_day=int(pd_), efficiency=eff / 100)
 base = cwr.compute(**args)
 fut = cwr.compute(**args, d_temp=d_t, d_rain_pct=d_p)
+inp = dict(lat=lat, lon=lon, alt=alt, crop=st.session_state["crop"], kc=(k1, k2, k3),
+           stages=(l1, l2, l3, l4), plant_month=pm, plant_day=int(pd_), eff=eff,
+           d_t=d_t, d_p=d_p)
 season = base["ETc (mm)"] > 0
 tb, tf = base[season].sum(), fut[season].sum()
 gb, gf = tb["Besoin brut (mm)"], tf["Besoin brut (mm)"]
@@ -260,6 +267,10 @@ elif gf < gb - 1:
                f"({gf - gb:+.0f} mm).")
 else:
     st.success("Dans le scénario futur choisi, le besoin en irrigation change peu.")
+
+with st.expander("Que faire ?", expanded=True):
+    for t in report.interpret(base, fut, inp)[1]:
+        st.markdown("- " + t)
 
 m = st.columns(4)
 m[0].metric("Eau consommée par la culture, aujourd'hui", f"{tb['ETc (mm)']:.0f} mm")
@@ -297,15 +308,12 @@ with st.expander("Voir le tableau détaillé"):
 
 # ---------- Rapport PDF ----------
 st.subheader("Rapport PDF à télécharger")
-st.write("Un document de 3 pages avec les données, les résultats expliqués et les graphiques.")
+st.write("Un document de 3 à 4 pages en langage simple : résumé, calendrier d'irrigation, graphiques, conseils et lexique.")
 r1, r2 = st.columns(2)
 rep_title = r1.text_input("Titre du rapport", "Besoins en eau des cultures")
 rep_author = r2.text_input("Auteur ou site (facultatif)")
 try:
-    pdf_bytes = report.build_pdf(
-        dict(lat=lat, lon=lon, alt=alt, crop=st.session_state["crop"], kc=(k1, k2, k3),
-             stages=(l1, l2, l3, l4), plant_month=pm, plant_day=int(pd_), eff=eff,
-             d_t=d_t, d_p=d_p, title=rep_title, author=rep_author), clim, base, fut)
+    pdf_bytes = report.build_pdf(dict(inp, title=rep_title, author=rep_author), clim, base, fut)
     st.download_button("Télécharger le rapport PDF", pdf_bytes,
                        "rapport_besoins_eau.pdf", "application/pdf", type="primary")
 except Exception as e:
