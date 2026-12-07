@@ -10,6 +10,7 @@ Outil pédagogique de modélisation des besoins en eau des cultures et en irriga
 - Besoins nets et bruts en irrigation selon l'efficacité du système
 - Scénario futur par deltas (température en °C, pluie en %)
 - Import/export CSV, graphique et tableau détaillé
+- Rapport PDF explicatif (données, méthode, résultats commentés, graphiques, tableau mensuel, limites)
 - Climat mensuel moyen téléchargé depuis NASA POWER à partir de la position du site
 - Position du site : saisie manuelle, GPS du navigateur ou recherche d'un lieu ; l'altitude est récupérée automatiquement (Open-Meteo)
 
