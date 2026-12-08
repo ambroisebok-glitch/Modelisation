@@ -6,9 +6,11 @@ import altair as alt
 import pandas as pd
 import streamlit as st
 
+import advanced_ui
 import cwr
 import geo
 import report
+import science
 
 try:
     from streamlit_geolocation import streamlit_geolocation
@@ -84,6 +86,9 @@ def load_crop():
         st.session_state[k] = c["kc"][i]
     for i, k in enumerate(("l1", "l2", "l3", "l4")):
         st.session_state[k] = c["stages"][i]
+    cp = science.CROP_PARAMS[st.session_state["crop"]]
+    st.session_state["zr"], st.session_state["p_dep"], st.session_state["ky"] = (
+        cp["zr"], cp["p"], cp["ky"])
 
 
 def set_system():
@@ -96,8 +101,9 @@ def set_scenario():
         st.session_state["d_t"], st.session_state["d_p"] = v
 
 
-if "k1" not in st.session_state:
+if "crop" not in st.session_state:
     st.session_state["crop"] = "Maïs"
+if "k1" not in st.session_state or "zr" not in st.session_state:
     load_crop()
 
 # ---------- En-tête ----------
@@ -189,6 +195,39 @@ with st.sidebar:
         d_t = st.slider("Hausse de température (°C)", 0.0, 6.0, key="d_t", step=0.1)
         d_p = st.slider("Variation des pluies (%)", -40, 40, key="d_p")
     st.caption("Scénarios illustratifs, pas des prévisions pour votre site.")
+
+    st.header("5. Sol et conduite de l'eau")
+    soil_name = st.selectbox("Type de sol", list(science.SOILS) + ["Personnalisé"], index=2,
+                             help="Détermine la réserve d'eau que le sol peut stocker.")
+    soil_fc, soil_wp = science.SOILS.get(soil_name, (0.25, 0.12))
+    if soil_name == "Personnalisé":
+        soil_fc = st.number_input("Capacité au champ (m³/m³)", 0.05, 0.60, 0.25, 0.01)
+        soil_wp = st.number_input("Point de flétrissement (m³/m³)", 0.01, 0.50, 0.12, 0.01)
+    else:
+        st.caption(f"Réserve utile : {1000 * (soil_fc - soil_wp):.0f} mm par mètre de sol.")
+    strat_label = st.selectbox("Stratégie d'irrigation", list(science.STRATEGIES.values()),
+                               index=1, key="strategy_label")
+    strategy = {v: k for k, v in science.STRATEGIES.items()}[strat_label]
+    tolerance = 0.5
+    if strategy == "deficit":
+        tolerance = st.slider("Tolérance au manque d'eau (%)", 10, 90, 50, 5,
+                              help="0 % = on irrigue dès le premier stress ; 100 % = on "
+                                   "attend que le sol soit presque sec. Plus la tolérance "
+                                   "est forte, plus on économise d'eau, mais plus le "
+                                   "rendement baisse.") / 100
+    with st.expander("Réglages avancés : racines, stress, rendement"):
+        zr_max = st.number_input("Profondeur racinaire maximale (m)", 0.2, 3.0, key="zr",
+                                 step=0.1)
+        p_dep = st.number_input("Fraction d'eau utilisable sans stress (p)", 0.10, 0.80,
+                                key="p_dep", step=0.05,
+                                help="Part de la réserve utile que la plante peut puiser "
+                                     "avant de souffrir.")
+        ky = st.number_input("Sensibilité du rendement à l'eau (Ky)", 0.2, 1.8, key="ky",
+                             step=0.05, help="Plus Ky est grand, plus le rendement chute "
+                                             "quand l'eau manque (FAO-33).")
+        init_frac = st.slider("Sol rempli au semis (% de la réserve utile)", 0, 100, 100,
+                              5) / 100
+        rof = st.slider("Part de la pluie perdue par ruissellement (%)", 0, 40, 5, 1) / 100
 
 alt_ = alt_m  # altitude (évite le conflit de nom avec la bibliothèque altair)
 
@@ -629,6 +668,23 @@ with tE:
     st.altair_chart(gg(alt.layer(ch, tx), "Calendrier d'irrigation : eau à apporter (mm)", 120),
                     width="stretch", theme=None)
 
+# ---------- Analyse avancée ----------
+adv = None
+try:
+    setup = science.Setup(
+        lat=float(lat), alt=float(alt_), kc=(float(k1), float(k2), float(k3)),
+        stages=(int(l1), int(l2), int(l3), int(l4)),
+        plant_doy=int(cwr.CUM[pm] + int(pd_) - 1), zr_max=float(zr_max), p=float(p_dep),
+        ky=float(ky), theta_fc=float(soil_fc), theta_wp=float(soil_wp),
+        init_frac=float(init_frac), rof=float(rof), eff=eff / 100, strategy=strategy,
+        tolerance=float(tolerance))
+    if setup.theta_fc <= setup.theta_wp:
+        st.error("La capacité au champ doit être supérieure au point de flétrissement.")
+    else:
+        adv = advanced_ui.render(clim, base, fut, inp, setup, d_t, d_p)
+except Exception as e:  # l'analyse avancée ne doit jamais bloquer le reste de l'application
+    st.error(f"L'analyse avancée n'a pas pu être calculée : {e}")
+
 with st.expander("Voir le tableau détaillé"):
     detail = pd.concat({NOW: base.rename(columns=LAB),
                         FUT: fut.rename(columns=LAB)}, axis=1)
@@ -640,12 +696,13 @@ with st.expander("Voir le tableau détaillé"):
 
 # ---------- Rapport PDF ----------
 st.subheader("Rapport PDF à télécharger")
-st.write("Un document d'environ 6 pages en langage simple : résumé, calendrier d'irrigation, graphiques, courbes, conseils et lexique.")
+st.write("Un document d'environ 8 pages : résumé, calendrier d'irrigation, graphiques, courbes, analyse avancée (bilan du sol, rendement, incertitude), conseils et lexique.")
 r1, r2 = st.columns(2)
 rep_title = r1.text_input("Titre du rapport", "Besoins en eau des cultures")
 rep_author = r2.text_input("Auteur ou site (facultatif)")
 try:
-    pdf_bytes = report.build_pdf(dict(inp, title=rep_title, author=rep_author), clim, base, fut)
+    pdf_bytes = report.build_pdf(dict(inp, title=rep_title, author=rep_author), clim, base, fut,
+                                 adv=adv)
     st.download_button("Télécharger le rapport PDF", pdf_bytes,
                        "rapport_besoins_eau.pdf", "application/pdf", type="primary")
 except Exception as e:
