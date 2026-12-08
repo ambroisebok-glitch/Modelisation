@@ -261,6 +261,84 @@ def cycle_curves(base, fut, inp):
     return days, kcs, ea, ef
 
 
+def fmt_ind(label, v):
+    if "Rendement" in label or "ETa / ETc" in label:
+        return f"{float(v):.0%}"
+    if "Jours" in label:
+        return f"{float(v):.0f}"
+    return f"{float(v):.0f}"
+
+
+def advanced_pages(pdf, adv, ct):
+    """Pages « analyse avancée » : synthèse, incertitude, semis, sensibilité, courbes du sol."""
+    pdf.add_page()
+    pdf.h1("Analyse avancée")
+    pdf.p(f"Modèle journalier du bilan d'eau du sol (FAO-56). Stratégie étudiée : "
+          f"{adv['label']}. Semis le {adv['start']}.")
+    ai = adv.get("aridity")
+    if ai:
+        pdf.p(f"Indice d'aridité (pluie / évaporation annuelle) : {ai['now'][0]:.2f} "
+              f"({ai['now'][1]}) aujourd'hui, {ai['fut'][0]:.2f} ({ai['fut'][1]}) dans le futur.")
+    tab = adv["summary"]
+    pdf.table(["Indicateur", "Aujourd'hui", "Futur"],
+              [[i, fmt_ind(i, r.iloc[0]), fmt_ind(i, r.iloc[1])] for i, r in tab.iterrows()],
+              [110, 40, 40], 8.5)
+
+    mc = adv.get("mc")
+    if mc is not None:
+        pdf.h1("Incertitude (Monte-Carlo)")
+        pdf.p(f"{adv.get('n_mc', 300)} simulations par scénario (pluie, ETo et Kc incertains). "
+              "P10 = une année sur dix plus favorable ; P90 = une année sur dix plus défavorable.")
+        rows = []
+        for sc_name in mc.index:
+            r = mc.loc[sc_name]
+            rows.append([sc_name,
+                         f"{r.iloc[0]:.0f} / {r.iloc[1]:.0f} / {r.iloc[2]:.0f}",
+                         f"{r.iloc[3]:.0%} / {r.iloc[4]:.0%} / {r.iloc[5]:.0%}",
+                         f"{r.iloc[6]:.0%}", f"{r.iloc[7]:.0%}"])
+        pdf.table(["Scénario", "Eau à prélever P10/P50/P90 (mm)",
+                   "Rdt pluvial P10/P50/P90", "Prob. d'irriguer", "Prob. perte > 10 %"],
+                  rows, [28, 52, 50, 30, 30], 7.5)
+
+    sow = adv.get("sow")
+    if sow:
+        pdf.h1("Date de semis")
+        pdf.p(f"Meilleur semis sans irrigation : {sow['best_now']} aujourd'hui "
+              f"(rendement relatif {sow['y_now']:.0%}), {sow['best_fut']} dans le futur "
+              f"({sow['y_fut']:.0%}). Semis le plus économe en eau : {sow['low_now']} "
+              f"aujourd'hui, {sow['low_fut']} dans le futur.")
+
+    sens = adv.get("sens")
+    if sens is not None and sens["Amplitude eau"].max() >= 1:
+        pdf.h1("Sensibilité : quels paramètres comptent le plus ?")
+        top = sens.sort_values("Amplitude eau", ascending=False).head(6)
+        pdf.table(["Paramètre (variation)", "Eau à prélever, bas (mm)", "haut (mm)"],
+                  [[r["Paramètre"], f"{r['Eau bas']:.0f}", f"{r['Eau haut']:.0f}"]
+                   for _, r in top.iterrows()], [100, 45, 45], 8.5)
+
+    d_now, d_fut = adv["daily"]["Aujourd'hui"], adv["daily"]["Futur"]
+    days = [int(x) for x in d_now["Jour"]]
+    if len(days) > 1:
+        pdf.curves(
+            "Eau manquante dans le sol au fil du cycle (mm)",
+            "Quand la courbe dépasse le seuil de stress (pointillé), la plante manque d'eau. "
+            "Les remontées brutales correspondent aux pluies ou aux irrigations.",
+            days, [("Aujourd'hui", [float(v) for v in d_now["Dr"]], C_BASE, False),
+                   ("Futur", [float(v) for v in d_fut["Dr"]], C_FUT, False),
+                   ("Seuil de stress", [float(v) for v in d_now["RAW"]], C_ETC, True)],
+            ct, markers=False, vgrid=True)
+        pdf.curves(
+            "Coefficient de stress Ks (1 = aucun stress)",
+            "Plus la courbe descend sous 1, plus la plante réduit sa consommation d'eau "
+            "et son rendement.",
+            days, [("Aujourd'hui", [float(v) for v in d_now["Ks"]], C_BASE, False),
+                   ("Futur", [float(v) for v in d_fut["Ks"]], C_FUT, False)],
+            ct, markers=False, vgrid=True)
+    pdf.p("Limites : pluies journalières synthétiques, sol homogène, durée de cycle fixe, pas "
+          "d'effet du CO2 ni de la salinité, Ky moyen sur le cycle, aucune calibration sur "
+          "des mesures de terrain. Lire ces résultats comme des ordres de grandeur.", 8.5)
+
+
 def interpret(base, fut, inp):
     """Explications en langage simple et conseils (liste de phrases)."""
     season, tb, tf, start, end = facts(base, fut, inp)
@@ -320,7 +398,7 @@ def interpret(base, fut, inp):
     return paras, tips
 
 
-def build_pdf(inp, clim, base, fut) -> bytes:
+def build_pdf(inp, clim, base, fut, adv=None) -> bytes:
     pdf = Report(format="A4")
     pdf.set_margins(10, 12, 10)
     pdf.set_auto_page_break(True, 16)
@@ -456,6 +534,13 @@ def build_pdf(inp, clim, base, fut) -> bytes:
                ("Futur", list(accumulate(etf)), C_FUT, False)], ct,
         markers=False, vgrid=True)
 
+    if adv:
+        try:
+            advanced_pages(pdf, adv, ct)
+        except Exception as e:  # le rapport de base reste disponible
+            pdf.add_page()
+            pdf.p(f"L'analyse avancée n'a pas pu être ajoutée au rapport : {e}", 9)
+
     pdf.add_page()
     pdf.h1("Les données utilisées")
     k, s = inp["kc"], inp["stages"]
@@ -505,6 +590,8 @@ def build_pdf(inp, clim, base, fut) -> bytes:
               "Pluie utile (pluie efficace) : part de la pluie que la plante peut utiliser.",
               "À apporter (besoin net) : ce qui manque après la pluie utile.",
               "À puiser (besoin brut) : à apporter, majoré des pertes du système d'irrigation.",
+              "Ks (coefficient de stress) : 1 si la plante a assez d'eau, il baisse quand "
+              "le sol s'assèche trop.",
               "Kc (coefficient cultural) : rapport entre l'eau que la culture consomme et "
               "l'évaporation de référence ; il change avec l'âge de la plante."):
         pdf.bullet(t)
