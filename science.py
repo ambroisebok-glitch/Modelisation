@@ -79,6 +79,7 @@ class Setup:
     trigger: float = 1.0     # irrigue quand l'épuisement atteint trigger x RAW
     refill: float = 1.0      # part de l'épuisement rattrapée à chaque irrigation
     tolerance: float = 0.5   # irrigation déficitaire : 0 = seuil RAW, 1 = point de flétrissement
+    max_dose: float = 0.0    # dose maximale par arrosage (mm à la racine), 0 = pas de limite
 
 
 @dataclass(frozen=True)
@@ -264,8 +265,12 @@ def simulate(s: Setup, w: Weather, daily=False):
 
         irr = 0.0
         thr = raw + s.tolerance * (taw - raw) if s.strategy == "deficit" else s.trigger * raw
+        if s.max_dose > 0:
+            thr = min(thr, s.max_dose)
         if s.strategy != "none" and dr > 0 and dr >= thr:
             irr = dr * (1.0 if s.strategy == "full" else s.refill)
+            if s.max_dose > 0:
+                irr = min(irr, s.max_dose)
             irr = min(irr, max(0.0, float(remaining[d]) - max(0.0, raw - dr)))
             if irr < 0.5:
                 irr = 0.0
@@ -416,3 +421,82 @@ def sensitivity(s: Setup, clim, d_temp=0.0, d_rain_pct=0.0) -> pd.DataFrame:
     df["Amplitude eau"] = (df["Eau haut"] - df["Eau bas"]).abs()
     df["Amplitude rend"] = (df["Rend haut"] - df["Rend bas"]).abs()
     return df
+
+
+# ---------------------------------------------------------------------------
+# Calendrier d'irrigation et verdict en langage simple
+# ---------------------------------------------------------------------------
+STAGE_NAMES = ["Semis et levée", "Croissance des feuilles", "Pleine croissance (fleurs, grains)",
+               "Maturité et récolte"]
+
+
+def stage_of(day, stages):
+    """Indice (0-3) du stade de la culture au jour `day` après le semis."""
+    cum = 0
+    for i, n in enumerate(stages):
+        cum += n
+        if day < cum:
+            return i
+    return 3
+
+
+def schedule(df: pd.DataFrame, setup: Setup) -> pd.DataFrame:
+    """Liste des irrigations : date, quantité, stade, état du sol avant l'apport."""
+    ev = df.index[df["Irrigation"] > 0.05].tolist()
+    rows = []
+    for n, i in enumerate(ev, start=1):
+        r = df.loc[i]
+        dr_start = df.loc[i - 1, "Dr"] if i > 0 else (1 - setup.init_frac) * df.loc[i, "TAW"]
+        fill = 100 * (1 - dr_start / r["TAW"]) if r["TAW"] > 0 else 100.0
+        rows.append({
+            "N°": n, "Date": r["Date"], "Jours après semis": int(r["Jour"]),
+            "Stade": STAGE_NAMES[stage_of(int(r["Jour"]), setup.stages)],
+            "Eau qui atteint les racines (mm)": float(r["Irrigation"]),
+            "Eau à prélever (mm)": float(r["Irrigation"]) / setup.eff,
+            "Litres par m²": float(r["Irrigation"]) / setup.eff,
+            "m³ par hectare": 10 * float(r["Irrigation"]) / setup.eff,
+            "Eau restante dans le sol avant (%)": float(max(0.0, min(100.0, fill))),
+        })
+    return pd.DataFrame(rows)
+
+
+def periods(df: pd.DataFrame, setup: Setup, block=10) -> pd.DataFrame:
+    """Eau à prélever par tranche de `block` jours depuis le semis."""
+    d = df.assign(Tranche=df["Jour"] // block)
+    g = d.groupby("Tranche").agg(Debut=("Date", "min"), Fin=("Date", "max"),
+                                 Irrigation=("Irrigation", "sum"), Pluie=("Pluie", "sum"))
+    g["Eau à prélever (mm)"] = g["Irrigation"] / setup.eff
+    g["Libellé"] = [f"{a.day}/{a.month}" for a in g["Debut"]]
+    return g.reset_index()
+
+
+def usual_interval(sched: pd.DataFrame):
+    """Intervalle habituel (jours) entre deux irrigations, ou None s'il y en a moins de 2."""
+    if len(sched) < 2:
+        return None
+    return float(np.median(np.diff(sched["Jours après semis"].to_numpy())))
+
+
+def verdict(rain_only: dict, full: dict):
+    """Réponse simple à « faut-il irriguer ? » : (code, titre, explication)."""
+    y, need = rain_only["Rendement relatif"], full["I_brute"]
+    if y >= 0.95 and need < 20:
+        return ("non", "Non, la pluie suffit",
+                "Dans ces conditions, la pluie et la réserve d'eau du sol couvrent les besoins "
+                "de la culture. Gardez un œil sur le ciel : une saison plus sèche que prévu "
+                "pourrait changer la réponse.")
+    if y >= 0.80:
+        return ("parfois", "Parfois, pour sécuriser la récolte",
+                f"Sans irrigation, la récolte serait environ {100 * (1 - y):.0f} % plus faible "
+                f"que le potentiel. Quelques apports d'eau ({need:.0f} mm au total) protègent "
+                "la récolte.")
+    return ("oui", "Oui, l'irrigation est nécessaire",
+            f"Sans irrigation, la récolte serait environ {100 * (1 - y):.0f} % plus faible que "
+            f"le potentiel. Il faut prévoir environ {need:.0f} mm d'eau sur le cycle.")
+
+
+def water_equiv(m3: float) -> str:
+    """Traduit un volume d'eau en images parlantes (bidons ou citernes)."""
+    if m3 < 100:
+        return f"{m3 * 50:,.0f} bidons de 20 L".replace(",", " ")
+    return f"{m3 / 10:,.0f} citernes de 10 m³".replace(",", " ")
