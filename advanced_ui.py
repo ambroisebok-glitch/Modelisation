@@ -75,6 +75,10 @@ def _sens(setup, clim, d_t, d_p):
     return sc.sensitivity(setup, clim, d_t, d_p)
 
 
+def fmt_ha(x):
+    return f"{x:g}".replace(".", ",")
+
+
 def fmt_date(d):
     return f"{d.day} {AB[d.month - 1].lower()}"
 
@@ -250,21 +254,166 @@ def chart_eto_scatter(c, pm_m, harg):
 
 
 # ---------------------------------------------------------------------------
+# Figures « quand irriguer »
+# ---------------------------------------------------------------------------
+STAGE_COL = alt.Scale(domain=sc.STAGE_NAMES, range=["#dcedc8", "#aed581", "#81c784", "#e6ce9a"])
+
+
+@st.cache_data(show_spinner=False)
+def _wy(setup, weather):
+    """Eau à prélever et rendement pour des conduites de plus en plus économes."""
+    rows = []
+    r = sc.simulate(replace(setup, strategy="none"), weather)
+    rows.append({"Eau": r["I_brute"], "Rendement": r["Rendement relatif"], "Conduite": "Sans irrigation"})
+    for tol in (0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9):
+        r = sc.simulate(replace(setup, strategy="deficit", tolerance=tol), weather)
+        rows.append({"Eau": r["I_brute"], "Rendement": r["Rendement relatif"],
+                     "Conduite": f"Tolérance {tol:.0%}"})
+    return pd.DataFrame(rows)
+
+
+def explain(c, text):
+    c.markdown(f"> **En clair :** {text}")
+
+
+def chart_when(c, sched, df, stages, title):
+    bands = df.assign(Stade=[sc.STAGE_NAMES[sc.stage_of(int(j), stages)] for j in df["Jour"]])
+    bands = bands.groupby("Stade").agg(Debut=("Date", "min"), Fin=("Date", "max")).reset_index()
+    rect = alt.Chart(bands).mark_rect(opacity=0.55).encode(
+        x=alt.X("Debut:T", title=None, axis=alt.Axis(format="%d/%m")), x2="Fin:T",
+        color=alt.Color("Stade:N", scale=STAGE_COL, legend=alt.Legend(orient="bottom", title=None)))
+    bars = alt.Chart(sched).mark_bar(size=9, color=C_NOW).encode(
+        x=alt.X("Date:T", title=None), y=alt.Y("Eau à prélever (mm):Q", title="Eau à prélever (mm)"),
+        tooltip=["N°", alt.Tooltip("Date:T", format="%d/%m/%Y"), "Stade",
+                 alt.Tooltip("Eau à prélever (mm):Q", format=".0f")])
+    show(c, gg(alt.layer(rect, bars), title, 300))
+
+
+def chart_tank(c, df, title):
+    d = df.copy()
+    d["Remplissage"] = 100 * (1 - d["Dr"] / d["TAW"].clip(lower=1e-6))
+    d["Seuil"] = 100 * (1 - d["RAW"] / d["TAW"].clip(lower=1e-6))
+    x = alt.X("Date:T", title=None, axis=alt.Axis(format="%d/%m"))
+    area = alt.Chart(d).mark_area(opacity=0.35, color=C_RAIN, line={"color": C_RAIN}).encode(
+        x=x, y=alt.Y("Remplissage:Q", title="Eau disponible dans le sol (%)",
+                     scale=alt.Scale(domain=[0, 100])),
+        tooltip=[alt.Tooltip("Date:T", format="%d/%m"), alt.Tooltip("Remplissage:Q", format=".0f")])
+    thr = alt.Chart(d).mark_line(color=C_ETC, strokeDash=[6, 3], strokeWidth=2).encode(
+        x=x, y="Seuil:Q")
+    layers = [area, thr]
+    ev = d[d["Irrigation"] > 0.05]
+    if len(ev):
+        layers.append(alt.Chart(ev).mark_rule(color=C_FUT, strokeWidth=2.5).encode(x=x))
+    show(c, gg(alt.layer(*layers), title, 300))
+
+
+def chart_periods(c, per_now, per_fut):
+    d = pd.concat([per_now.assign(Scénario=NOW), per_fut.assign(Scénario=FUT)])
+    order = list(per_now["Libellé"])
+    ch = alt.Chart(d).mark_bar().encode(
+        x=alt.X("Libellé:N", sort=order, title="Début de chaque tranche de 10 jours (jour/mois)",
+                axis=alt.Axis(labelAngle=-45)),
+        xOffset="Scénario:N", y=alt.Y("Eau à prélever (mm):Q", title="Eau à prélever (mm)"),
+        color=COL_SC, tooltip=["Scénario", "Libellé", alt.Tooltip("Eau à prélever (mm):Q", format=".0f")])
+    show(c, gg(ch, "Eau à prélever, par tranche de 10 jours", 300))
+
+
+def chart_cum_irr(c, df_now, df_fut, eff):
+    parts = []
+    for name, d in ((NOW, df_now), (FUT, df_fut)):
+        parts.append(pd.DataFrame({"Date": d["Date"], "mm": d["Irrigation"].cumsum() / eff,
+                                   "Scénario": name}))
+    ch = alt.Chart(pd.concat(parts)).mark_line(strokeWidth=2.5, interpolate="step-after").encode(
+        x=alt.X("Date:T", title=None, axis=alt.Axis(format="%d/%m")),
+        y=alt.Y("mm:Q", title="Eau à prélever, cumulée (mm)"), color=COL_SC,
+        tooltip=["Scénario", alt.Tooltip("Date:T", format="%d/%m"), alt.Tooltip("mm:Q", format=".0f")])
+    show(c, gg(ch, "Eau puisée depuis le semis (cumul)", 300))
+
+
+def chart_water_yield(c, wy_now, wy_fut):
+    d = pd.concat([wy_now.assign(Scénario=NOW), wy_fut.assign(Scénario=FUT)])
+    base = alt.Chart(d).encode(
+        x=alt.X("Eau:Q", title="Eau à prélever (mm)"),
+        y=alt.Y("Rendement:Q", title="Récolte (1 = récolte maximale)", scale=alt.Scale(domain=[0, 1.05]),
+                axis=alt.Axis(format="%")),
+        color=COL_SC, tooltip=["Scénario", "Conduite", alt.Tooltip("Eau:Q", format=".0f"),
+                               alt.Tooltip("Rendement:Q", format=".0%")])
+    show(c, gg(alt.layer(base.mark_line(strokeWidth=2.5), base.mark_point(filled=True, size=70)),
+               "Quelle récolte pour quelle quantité d'eau ?", 320))
+
+
+def sched_for(setup, weather):
+    """Calendrier : si l'utilisateur a choisi « sans irrigation », on montre l'irrigation complète."""
+    s2 = setup if setup.strategy != "none" else replace(setup, strategy="full")
+    res, df = _daily(s2, weather)
+    return s2, res, df, sc.schedule(df, s2)
+
+
+def plain_top(clim, inp, setup, d_t, d_p, area_ha):
+    """Réponse en clair, tout en haut de la page."""
+    w_now = _weather(clim, setup, 0.0, 0.0)
+    w_fut = _weather(clim, setup, float(d_t), float(d_p))
+    rp, rf = sc.run_strategies(setup, w_now)
+    rpf, rff = sc.run_strategies(setup, w_fut)
+    code, title, text = sc.verdict(rp, rf)
+    bg, bd = {"non": ("#e8f5e9", "#2e7d32"), "parfois": ("#fff8e1", "#f9a825"),
+              "oui": ("#e3f2fd", "#1565c0")}[code]
+    st.markdown(
+        f'<div style="background:{bg};border-left:8px solid {bd};padding:14px 18px;'
+        f'border-radius:6px;color:#222"><div style="font-size:0.85rem;color:#555">'
+        f'Faut-il irriguer cette culture ?</div><div style="font-size:1.5rem;font-weight:700">'
+        f'{title}</div><div style="margin-top:6px">{text}</div></div>', unsafe_allow_html=True)
+
+    s2, res, df, sched = sched_for(setup, w_now)
+    s2f, resf, dff, schedf = sched_for(setup, w_fut)
+    k = st.columns(4)
+    k[0].metric("Eau à puiser sur tout le cycle", f"{res['I_brute']:.0f} mm",
+                f"{res['I_brute']:.0f} litres par m²", delta_color="off")
+    k[1].metric(f"Pour votre champ ({fmt_ha(area_ha)} ha)", f"{res['I_brute'] * 10 * area_ha:,.0f} m³".replace(",", " "),
+                sc.water_equiv(res['I_brute'] * 10 * area_ha),
+                delta_color="off")
+    if len(sched):
+        itv = sc.usual_interval(sched)
+        k[2].metric("Premier arrosage", fmt_date(sched["Date"].iloc[0]),
+                    f"{len(sched)} arrosages en tout", delta_color="off")
+        k[3].metric("Rythme habituel", f"tous les {itv:.0f} jours" if itv else "un seul apport",
+                    f"environ {sched['Eau à prélever (mm)'].median():.0f} mm à chaque fois",
+                    delta_color="off")
+    else:
+        k[2].metric("Premier arrosage", "aucun", "la pluie suffit", delta_color="off")
+        k[3].metric("Rythme habituel", "sans objet", delta_color="off")
+    diff = resf["I_brute"] - res["I_brute"]
+    if abs(diff) >= 1:
+        st.caption(f"Dans le climat futur choisi, il faudrait {resf['I_brute']:.0f} mm "
+                   f"({diff:+.0f} mm) et {len(schedf)} arrosages. "
+                   + ("Calendrier calculé pour une irrigation complète." if setup.strategy == "none"
+                      else ""))
+    if inp["crop"] == "Riz":
+        st.warning("Le riz de bas-fond cultivé en eau stagnante a besoin d'une lame d'eau "
+                   "permanente : ce modèle ne la prend pas en compte (il suppose un sol "
+                   "non inondé). Lisez le résultat comme un ordre de grandeur.")
+    st.caption("Détail et figures plus bas, dans « Analyse détaillée ». Ce sont des estimations : "
+               "vérifiez toujours l'humidité réelle du sol avant d'arroser.")
+
+
+# ---------------------------------------------------------------------------
 # Rendu principal
 # ---------------------------------------------------------------------------
-def render(clim, base, fut, inp, setup, d_t, d_p):
+def render(clim, base, fut, inp, setup, d_t, d_p, area_ha=1.0):
     """Affiche l'analyse avancée et renvoie un dictionnaire de résultats pour le PDF."""
-    st.header("Analyse avancée (niveau recherche)")
-    st.caption("Modèle journalier du bilan hydrique du sol (FAO-56), réponse du rendement à "
-               "l'eau (FAO-33), incertitude, sensibilité et validation. Les méthodes et leurs "
-               "limites sont décrites dans l'onglet « Méthodes et références ».")
+    st.header("Analyse détaillée : quand irriguer, combien d'eau, quels risques")
+    st.caption("Chaque onglet répond à une question simple. Sous chaque graphique, la phrase "
+               "« En clair » explique comment le lire. Les mots techniques sont expliqués dans "
+               "l'onglet « Méthodes et références ».")
 
-    with st.expander("Réglages de l'analyse (incertitude, taille de l'échantillon)"):
+    with st.expander("Réglages de l'analyse (nombre de simulations, variabilité des pluies)"):
         c1, c2, c3, c4 = st.columns(4)
-        n_mc = c1.slider("Simulations Monte-Carlo", 100, 1000, 300, 50)
-        rain_cv = c2.slider("Variabilité des pluies (CV, %)", 10, 60, 30, 5) / 100
-        eto_cv = c3.slider("Incertitude sur l'ETo (%)", 0, 20, 8, 1) / 100
-        kc_cv = c4.slider("Incertitude sur le Kc (%)", 0, 20, 8, 1) / 100
+        n_mc = c1.slider("Nombre de simulations", 100, 1000, 300, 50,
+                         help="Plus il est grand, plus le résultat est stable (mais plus lent).")
+        rain_cv = c2.slider("Irrégularité des pluies (%)", 10, 60, 30, 5,
+                            help="Plus la valeur est forte, plus les pluies varient d'une année à l'autre.") / 100
+        eto_cv = c3.slider("Incertitude sur l'évaporation (%)", 0, 20, 8, 1) / 100
+        kc_cv = c4.slider("Incertitude sur la plante (%)", 0, 20, 8, 1) / 100
 
     w_now = _weather(clim, setup, 0.0, 0.0)
     w_fut = _weather(clim, setup, float(d_t), float(d_p))
@@ -273,6 +422,9 @@ def render(clim, base, fut, inp, setup, d_t, d_p):
     rp_now, rf_now = sc.run_strategies(setup, w_now)
     rp_fut, rf_fut = sc.run_strategies(setup, w_fut)
     label = sc.STRATEGIES[setup.strategy]
+    s2, res_c_now, df_c_now, sch_now = sched_for(setup, w_now)
+    _, res_c_fut, df_c_fut, sch_fut = sched_for(setup, w_fut)
+    per_now, per_fut = sc.periods(df_c_now, s2), sc.periods(df_c_fut, s2)
 
     eto_a_now, eto_a_fut = float(w_now.eto.sum()), float(w_fut.eto.sum())
     ai_now, cl_now = sc.aridity_index(clim, eto_a_now)
@@ -282,94 +434,161 @@ def render(clim, base, fut, inp, setup, d_t, d_p):
     mc_now = _mc(setup, clim, 0.0, 0.0, n_mc, rain_cv, eto_cv, kc_cv)
     mc_fut = _mc(setup, clim, float(d_t), float(d_p), n_mc, rain_cv, eto_cv, kc_cv)
 
-    start_doy_label = fmt_date(sc.start_date(setup))
-    out = {"label": label, "start": start_doy_label,
-           "daily": {NOW: df_now, FUT: df_fut}}
+    start_label = fmt_date(sc.start_date(setup))
+    code, vtitle, vtext = sc.verdict(rp_now, rf_now)
+    out = {"label": label, "start": start_label, "area_ha": float(area_ha),
+           "daily": {NOW: df_now, FUT: df_fut},
+           "verdict": {"code": code, "title": vtitle, "text": vtext},
+           "schedule": {NOW: sch_now, FUT: sch_fut},
+           "sched_label": sc.STRATEGIES[s2.strategy],
+           "interval": sc.usual_interval(sch_now),
+           "eau_now": float(res_c_now["I_brute"]), "eau_fut": float(res_c_fut["I_brute"]),
+           "periods": {NOW: per_now, FUT: per_fut}, "stages": setup.stages}
 
-    tabs = st.tabs(["Synthèse", "Bilan journalier", "Rendement", "Incertitude",
-                    "Date de semis", "Sensibilité", "ETo et validation",
-                    "Méthodes et références"])
+    (t_when, t_water, t_soil, t_yield, t_risk, t_sow, t_sens, t_check,
+     t_meth) = st.tabs(["Quand irriguer ?", "Combien d'eau ?", "Eau du sol",
+                        "Récolte attendue", "Et si l'année est sèche ?", "Quand semer ?",
+                        "Ce qui compte le plus", "Contrôle des calculs",
+                        "Méthodes et références"])
 
-    # ---------- Synthèse ----------
-    with tabs[0]:
+    # ---------- Quand irriguer ? ----------
+    with t_when:
+        which = st.radio("Climat à afficher", [NOW, FUT], horizontal=True, key="adv_when")
+        sch = sch_now if which == NOW else sch_fut
+        dfx = df_c_now if which == NOW else df_c_fut
+        st.caption(f"Calendrier calculé pour : {sc.STRATEGIES[s2.strategy].lower()}. "
+                   f"Semis le {start_label}.")
+        if sch.empty:
+            st.success("Aucun arrosage nécessaire dans ce scénario : la pluie et l'eau déjà "
+                       "présente dans le sol suffisent.")
+        else:
+            itv = sc.usual_interval(sch)
+            tot = float(sch["Eau à prélever (mm)"].sum())
+            m = st.columns(4)
+            m[0].metric("Premier arrosage", fmt_date(sch["Date"].iloc[0]))
+            m[1].metric("Dernier arrosage", fmt_date(sch["Date"].iloc[-1]))
+            m[2].metric("Nombre d'arrosages", f"{len(sch)}")
+            m[3].metric("Eau totale à puiser", f"{tot:.0f} mm",
+                        f"{tot * 10 * area_ha:,.0f} m³ pour {fmt_ha(area_ha)} ha".replace(",", " "),
+                        delta_color="off")
+            explain(st, "chaque barre du premier graphique est un arrosage : sa date, et la "
+                        "quantité d'eau à puiser. Les couleurs de fond montrent le stade de la "
+                        "culture. Les arrosages tombent surtout en pleine croissance, quand la "
+                        "plante boit le plus.")
+            a, b = st.columns(2)
+            safe(a, chart_when, sch, dfx, setup.stages, "Les arrosages, date par date")
+            safe(b, chart_tank, dfx, "Le « réservoir » d'eau du sol")
+            explain(b, "la zone bleue est l'eau disponible pour la plante. Quand elle descend "
+                       "sous la ligne orange, la plante souffre de la soif : on arrose (trait "
+                       "orange vertical) pour remplir le réservoir.")
+            a, b = st.columns(2)
+            safe(a, chart_periods, per_now, per_fut)
+            safe(b, chart_cum_irr, df_c_now, df_c_fut, s2.eff)
+            explain(a, "pour s'organiser : combien d'eau prévoir dans chaque période de 10 jours. "
+                       "Les périodes sans barre sont celles où la pluie suffit.")
+
+            st.subheader("Le calendrier, ligne par ligne")
+            tab = sch.copy()
+            tab["Date"] = tab["Date"].dt.strftime("%d/%m/%Y")
+            tab[f"Pour {fmt_ha(area_ha)} ha (m³)"] = sch["m³ par hectare"] * area_ha
+            cols = ["N°", "Date", "Stade", "Eau à prélever (mm)", "m³ par hectare",
+                    f"Pour {fmt_ha(area_ha)} ha (m³)", "Eau restante dans le sol avant (%)"]
+            st.dataframe(tab[cols].round(1), width="stretch", hide_index=True)
+            st.download_button("Télécharger le calendrier (CSV)",
+                               tab[cols].round(2).to_csv(index=False).encode("utf-8"),
+                               "calendrier_irrigation.csv", "text/csv")
+            dose = float(sch["Eau à prélever (mm)"].median())
+            rule = (f"arrosez environ tous les **{itv:.0f} jours** en pleine saison, avec "
+                    f"**{dose:.0f} litres par m²** (= {dose:.0f} mm) à chaque fois. "
+                    if itv else f"un seul apport d'environ **{dose:.0f} litres par m²** suffit. ")
+            st.info("**Règle simple à retenir :** " + rule +
+                    "Si une grosse pluie tombe (plus de 10 mm), repoussez l'arrosage de quelques "
+                    "jours. Avant d'arroser, vérifiez avec les doigts : si la terre est encore "
+                    "fraîche à 10 cm de profondeur, attendez.")
+            st.caption("1 mm d'eau = 1 litre par m² = 10 m³ par hectare. 1 m³ = 1 000 litres = "
+                       "50 bidons de 20 litres.")
+
+    # ---------- Combien d'eau ? ----------
+    with t_water:
         k = st.columns(4)
         k[0].metric("Indice d'aridité, aujourd'hui", f"{ai_now:.2f}", cl_now, delta_color="off")
         k[1].metric("Indice d'aridité, futur", f"{ai_fut:.2f}", cl_fut, delta_color="off")
-        k[2].metric("Rendement relatif (pluvial), aujourd'hui", f"{rp_now['Rendement relatif']:.0%}")
-        k[3].metric("Rendement relatif (pluvial), futur", f"{rp_fut['Rendement relatif']:.0%}",
+        k[2].metric("Récolte sans irrigation, aujourd'hui", f"{rp_now['Rendement relatif']:.0%}")
+        k[3].metric("Récolte sans irrigation, futur", f"{rp_fut['Rendement relatif']:.0%}",
                     f"{(rp_fut['Rendement relatif'] - rp_now['Rendement relatif']) * 100:+.0f} points",
                     delta_color="normal")
+        explain(st, "l'indice d'aridité compare la pluie de l'année à l'eau que l'air peut "
+                    "évaporer. Plus il est bas, plus le climat est sec. « Récolte » = part de la "
+                    "récolte maximale obtenue (100 % = aucun manque d'eau).")
         rows = [
-            ("Besoin de la culture ETc (mm)", res_now["ETc"], res_fut["ETc"]),
-            ("Eau consommée ETa, sans irrigation (mm)", rp_now["ETa"], rp_fut["ETa"]),
-            ("ETa / ETc, sans irrigation", rp_now["ETa/ETc"], rp_fut["ETa/ETc"]),
-            ("Jours de stress hydrique, sans irrigation", rp_now["Jours de stress"],
+            ("Besoin de la culture (mm)", res_now["ETc"], res_fut["ETc"]),
+            ("Eau réellement consommée sans irrigation (mm)", rp_now["ETa"], rp_fut["ETa"]),
+            ("Part du besoin couvert sans irrigation", rp_now["ETa/ETc"], rp_fut["ETa/ETc"]),
+            ("Jours où la plante a soif, sans irrigation", rp_now["Jours de stress"],
              rp_fut["Jours de stress"]),
-            ("Rendement relatif, sans irrigation", rp_now["Rendement relatif"],
+            ("Récolte sans irrigation (% du maximum)", rp_now["Rendement relatif"],
              rp_fut["Rendement relatif"]),
-            ("Eau nette à apporter, irrigation complète (mm)", rf_now["I_net"], rf_fut["I_net"]),
-            ("Eau à prélever, irrigation complète (mm)", rf_now["I_brute"], rf_fut["I_brute"]),
-            (f"Eau à prélever, stratégie choisie (mm)", res_now["I_brute"], res_fut["I_brute"]),
-            (f"Rendement relatif, stratégie choisie", res_now["Rendement relatif"],
+            ("Eau à faire arriver aux racines, irrigation complète (mm)", rf_now["I_net"], rf_fut["I_net"]),
+            ("Eau à puiser, irrigation complète (mm)", rf_now["I_brute"], rf_fut["I_brute"]),
+            ("Eau à puiser, stratégie choisie (mm)", res_now["I_brute"], res_fut["I_brute"]),
+            ("Récolte, stratégie choisie (% du maximum)", res_now["Rendement relatif"],
              res_fut["Rendement relatif"]),
-            ("Drainage profond perdu (mm)", rp_now["Drainage"], rp_fut["Drainage"]),
+            ("Eau perdue en profondeur (mm)", rp_now["Drainage"], rp_fut["Drainage"]),
         ]
         tab = pd.DataFrame(rows, columns=["Indicateur", NOW, FUT]).set_index("Indicateur")
         st.dataframe(tab.style.format("{:.2f}"), width="stretch")
         out["summary"] = tab
-
         cmp_rows = pd.DataFrame({
-            "Modèle": ["Mensuel simplifié (pluie efficace SCS)", "Journalier (bilan du sol)"],
+            "Modèle": ["Rapide (mois par mois)", "Détaillé (jour par jour)"],
             NOW: [float(base["Besoin brut (mm)"][base["ETc (mm)"] > 0].sum()), rf_now["I_brute"]],
             FUT: [float(fut["Besoin brut (mm)"][fut["ETc (mm)"] > 0].sum()), rf_fut["I_brute"]],
         }).set_index("Modèle")
-        st.subheader("Comparaison des deux modèles : eau à prélever (mm)")
+        st.subheader("Les deux méthodes donnent-elles le même ordre de grandeur ?")
         st.dataframe(cmp_rows.style.format("{:.0f}"), width="stretch")
-        st.caption("Le modèle mensuel ignore la réserve d'eau du sol et la distribution de la "
-                   "pluie dans le temps ; l'écart mesure ce que ces deux effets changent. Si les "
-                   "deux modèles donnent le même ordre de grandeur, le résultat est robuste.")
-
-        if rf_now["I_brute"] < 1 and rf_fut["I_brute"] < 1:
-            st.success("Dans ces hypothèses, la pluie et la réserve d'eau du sol suffisent : "
-                       "aucune irrigation n'est nécessaire, aujourd'hui comme dans le futur.")
-        else:
-            st.info(f"Stratégie étudiée : **{label}**. Eau à prélever : "
-                    f"**{res_now['I_brute']:.0f} mm** aujourd'hui, **{res_fut['I_brute']:.0f} mm** "
-                    f"dans le futur, soit {res_now['I_brute'] * 10:.0f} et "
-                    f"{res_fut['I_brute'] * 10:.0f} m³ par hectare.")
+        explain(st, "la méthode rapide ignore l'eau déjà stockée dans le sol et le moment des "
+                    "pluies. Si les deux chiffres sont proches, le résultat est solide ; s'ils "
+                    "sont très différents, fiez-vous à la méthode détaillée.")
         if inp["crop"] in sc.KY_UNCERTAIN:
-            st.warning("Le facteur Ky de cette culture est mal documenté : lisez le rendement "
-                       "relatif comme un ordre de grandeur.")
+            st.warning("La sensibilité au manque d'eau de cette culture est mal documentée : "
+                       "lisez la récolte attendue comme un ordre de grandeur.")
 
-    # ---------- Bilan journalier ----------
-    with tabs[1]:
-        which = st.radio("Scénario à afficher", [NOW, FUT], horizontal=True, key="adv_which")
-        dfx = df_now if which == NOW else df_fut
-        st.caption(f"Stratégie : {label}. Semis le {start_doy_label}. "
-                   "Les pluies sont réparties en événements journaliers (voir Méthodes).")
+    # ---------- Eau du sol ----------
+    with t_soil:
+        which2 = st.radio("Climat à afficher", [NOW, FUT], horizontal=True, key="adv_which")
+        dfx = df_now if which2 == NOW else df_fut
+        st.caption(f"Conduite : {label}. Semis le {start_label}. Les pluies du mois sont "
+                   "réparties en journées de pluie (voir Méthodes).")
         a, b = st.columns(2)
-        safe(a, chart_depletion, dfx, f"Réserve d'eau du sol : {which.lower()}")
-        safe(b, chart_eta, dfx, "Besoin et consommation réelle de la culture")
+        safe(a, chart_depletion, dfx, f"Eau manquante dans le sol ({which2.lower()})")
+        safe(b, chart_eta, dfx, "Ce que la plante voudrait boire et ce qu'elle boit")
+        explain(a, "plus la zone bleue est haute, plus le sol est sec. Au-dessus de la ligne "
+                   "orange, la plante manque d'eau.")
+        explain(b, "l'écart entre les deux courbes, c'est le manque d'eau : la plante ferme ses "
+                   "pores pour économiser l'eau, ce qui freine sa croissance.")
         a, b = st.columns(2)
-        safe(a, chart_ks, dfx, "Stress hydrique (1 = aucun stress)")
+        safe(a, chart_ks, dfx, "Confort hydrique de la plante (1 = tout va bien)")
         safe(b, chart_flows, res_now, res_fut)
+        explain(a, "1 = la plante a assez d'eau ; plus la courbe descend, plus elle souffre.")
+        explain(b, "d'où vient l'eau et où elle va : la pluie, l'irrigation, et ce qui est perdu "
+                   "(drainage en profondeur, ruissellement).")
         safe(st, chart_cumul, df_now, df_fut)
-        with st.expander("Voir le tableau journalier"):
+        with st.expander("Voir le tableau jour par jour"):
             show_df = dfx.drop(columns=["Jour"]).copy()
             show_df["Date"] = show_df["Date"].dt.strftime("%d/%m/%Y")
             st.dataframe(show_df.round(2), width="stretch")
-            st.download_button("Télécharger le bilan journalier (CSV)",
+            st.download_button("Télécharger le bilan jour par jour (CSV)",
                                show_df.round(3).to_csv(index=False).encode("utf-8"),
                                "bilan_journalier.csv", "text/csv")
 
-    # ---------- Rendement ----------
-    with tabs[2]:
-        st.write("Le rendement relatif compare le rendement obtenu à celui d'une culture sans "
-                 "manque d'eau (1 = rendement potentiel). Il suit la relation de la FAO "
-                 f"1 − Ya/Ym = Ky × (1 − ETa/ETc), avec **Ky = {setup.ky:.2f}** pour {inp['crop']}.")
+    # ---------- Récolte attendue ----------
+    with t_yield:
+        st.write("La « récolte attendue » est exprimée en part de la récolte maximale (celle "
+                 "d'une culture qui ne manque jamais d'eau). Elle suit la relation de la FAO : "
+                 "plus la plante manque d'eau, plus la récolte baisse, au rythme de "
+                 f"**Ky = {setup.ky:.2f}** pour {inp['crop']}.")
         yd = pd.DataFrame({
             "Scénario": [NOW, FUT, NOW, FUT, NOW, FUT],
-            "Conduite": ["Pluvial"] * 2 + ["Irrigation complète"] * 2 + [label] * 2,
+            "Conduite": ["Sans irrigation"] * 2 + ["Irrigation complète"] * 2 + [label] * 2,
             "Rendement relatif": [rp_now["Rendement relatif"], rp_fut["Rendement relatif"],
                                   rf_now["Rendement relatif"], rf_fut["Rendement relatif"],
                                   res_now["Rendement relatif"], res_fut["Rendement relatif"]]})
@@ -379,11 +598,11 @@ def render(clim, base, fut, inp, setup, d_t, d_p):
             ch = alt.Chart(yd).mark_bar().encode(
                 x=alt.X("Conduite:N", title=None, axis=alt.Axis(labelAngle=0, labelLimit=220)),
                 xOffset="Scénario:N",
-                y=alt.Y("Rendement relatif:Q", title="Rendement relatif",
+                y=alt.Y("Rendement relatif:Q", title="Récolte (% du maximum)",
                         scale=alt.Scale(domain=[0, 1.05]), axis=alt.Axis(format="%")),
                 color=COL_SC, tooltip=["Scénario", "Conduite",
                                        alt.Tooltip("Rendement relatif:Q", format=".0%")])
-            show(c, gg(ch, "Rendement relatif selon la conduite de l'eau", 320))
+            show(c, gg(ch, "Récolte attendue selon la conduite de l'eau", 320))
 
         a, b = st.columns(2)
         safe(a, chart_yield)
@@ -393,49 +612,62 @@ def render(clim, base, fut, inp, setup, d_t, d_p):
         def chart_ks_cycle(c):
             ch = alt.Chart(ks_long).mark_line(strokeWidth=2.5).encode(
                 x=alt.X("Jour:Q", title="Jours après le semis"),
-                y=alt.Y("Ks:Q", title="Ks", scale=alt.Scale(domain=[0, 1])), color=COL_SC,
-                tooltip=["Scénario", "Jour", alt.Tooltip("Ks:Q", format=".2f")])
-            show(c, gg(ch, "Stress au fil du cycle (stratégie choisie)", 320))
+                y=alt.Y("Ks:Q", title="Confort hydrique", scale=alt.Scale(domain=[0, 1])),
+                color=COL_SC, tooltip=["Scénario", "Jour", alt.Tooltip("Ks:Q", format=".2f")])
+            show(c, gg(ch, "La plante a-t-elle soif ? (conduite choisie)", 320))
         safe(b, chart_ks_cycle)
-        st.caption("Ky indicatif (FAO-33, éd. 1979) : valeur moyenne sur le cycle entier. "
-                   "Une sensibilité plus forte à la floraison n'est pas modélisée ici.")
+        explain(a, "sans irrigation, la récolte peut chuter ; avec une irrigation complète elle "
+                   "reste proche du maximum.")
+        wy_now, wy_fut = _wy(setup, w_now), _wy(setup, w_fut)
+        safe(st, chart_water_yield, wy_now, wy_fut)
+        explain(st, "chaque point est une façon de conduire l'eau, de « aucune irrigation » (à "
+                    "gauche) à « irrigation complète » (à droite). La courbe aide à choisir : "
+                    "si elle devient presque plate vers la droite, l'eau supplémentaire apporte "
+                    "peu de récolte en plus.")
+        st.caption("Sensibilité Ky d'après la FAO (1979), valeur moyenne sur le cycle entier. "
+                   "Une sensibilité plus forte à la floraison n'est pas modélisée.")
 
-    # ---------- Incertitude ----------
-    with tabs[3]:
-        st.write(f"{n_mc} simulations par scénario. Trois sources d'incertitude sont propagées : "
-                 f"la variabilité des pluies (CV {rain_cv:.0%}), l'erreur sur l'ETo "
-                 f"({eto_cv:.0%}) et sur le Kc ({kc_cv:.0%}). Les mêmes tirages aléatoires "
-                 "servent aux deux scénarios, ce qui rend la comparaison plus fiable.")
+    # ---------- Et si l'année est sèche ? ----------
+    with t_risk:
+        st.write(f"Nous simulons {n_mc} années différentes pour chaque climat, avec des pluies "
+                 f"plus ou moins irrégulières (irrégularité {rain_cv:.0%}), et une incertitude "
+                 f"sur l'évaporation ({eto_cv:.0%}) et sur la plante ({kc_cv:.0%}). Les mêmes "
+                 "années tirées au hasard servent aux deux climats pour une comparaison juste.")
         rows = []
         for name, m in ((NOW, mc_now), (FUT, mc_fut)):
             pi = sc.percentiles(m["I_brute"])
             py = sc.percentiles(m["Rendement pluvial"])
-            rows.append({"Scénario": name,
-                         "Eau à prélever P10 (mm)": pi["P10"], "P50": pi["P50"], "P90": pi["P90"],
-                         "Rendement pluvial P10": py["P10"], "Rdt P50": py["P50"],
-                         "Rdt P90": py["P90"],
-                         "Prob. d'irriguer (> 20 mm)": float((m["I_brute"] > 20).mean()),
-                         "Prob. de perdre > 10 % de rdt (pluvial)":
+            rows.append({"Climat": name,
+                         "Année favorable : eau à puiser (mm)": pi["P10"],
+                         "Année moyenne": pi["P50"], "Année défavorable": pi["P90"],
+                         "Récolte sans irrigation, année favorable": py["P90"],
+                         "Récolte, année moyenne": py["P50"],
+                         "Récolte, année défavorable": py["P10"],
+                         "Chance qu'il faille irriguer": float((m["I_brute"] > 20).mean()),
+                         "Chance de perdre plus de 10 % de récolte sans irriguer":
                              float((m["Rendement pluvial"] < 0.9).mean())})
-        mc_tab = pd.DataFrame(rows).set_index("Scénario")
+        mc_tab = pd.DataFrame(rows).set_index("Climat")
         st.dataframe(mc_tab.style.format("{:.2f}"), width="stretch")
         out["mc"] = mc_tab
         a, b = st.columns(2)
-        safe(a, chart_hist, mc_now, mc_fut, "I_brute", "Eau à prélever (mm)",
-             "Distribution de l'eau à prélever (irrigation complète)")
-        safe(b, chart_ecdf, mc_now, mc_fut, "I_brute", "Eau à prélever (mm)",
-             "Probabilité cumulée de l'eau à prélever")
+        safe(a, chart_hist, mc_now, mc_fut, "I_brute", "Eau à puiser (mm)",
+             "Quelle quantité d'eau selon les années ?")
+        safe(b, chart_ecdf, mc_now, mc_fut, "I_brute", "Eau à puiser (mm)",
+             "Probabilité de ne pas dépasser une quantité d'eau")
+        explain(a, "chaque barre compte les années où il a fallu cette quantité d'eau. Plus "
+                   "l'histogramme est étalé, plus l'incertitude est grande.")
+        explain(b, "lisez : « une fois sur N, la quantité d'eau ne dépasse pas telle valeur ». "
+                   "Pour être tranquille 9 années sur 10, prévoyez la valeur lue à 90 %.")
         a, b = st.columns(2)
-        safe(a, chart_hist, mc_now, mc_fut, "Rendement pluvial", "Rendement relatif",
-             "Distribution du rendement sans irrigation")
-        safe(b, chart_ecdf, mc_now, mc_fut, "Rendement pluvial", "Rendement relatif",
-             "Probabilité cumulée du rendement sans irrigation")
-        st.caption("Lecture : P10 = une année sur dix est plus favorable, P90 = une année sur "
-                   "dix est plus défavorable. Pour dimensionner un système d'irrigation, "
-                   "on se base plutôt sur P75 ou P90 que sur la valeur moyenne.")
+        safe(a, chart_hist, mc_now, mc_fut, "Rendement pluvial", "Récolte (1 = maximum)",
+             "Quelle récolte sans irrigation selon les années ?")
+        safe(b, chart_ecdf, mc_now, mc_fut, "Rendement pluvial", "Récolte (1 = maximum)",
+             "Probabilité d'obtenir au plus telle récolte")
+        explain(st, "pour dimensionner une réserve d'eau ou une pompe, ne vous basez pas sur "
+                    "l'année moyenne : prenez l'année défavorable.")
 
-    # ---------- Date de semis ----------
-    with tabs[4]:
+    # ---------- Quand semer ? ----------
+    with t_sow:
         step = st.select_slider("Pas de calcul (jours)", options=[5, 7, 10, 15, 20], value=10,
                                 key="adv_step")
         scan_now = _scan(setup, w_now, step)
@@ -445,45 +677,47 @@ def render(clim, base, fut, inp, setup, d_t, d_p):
         low_n = scan_now.loc[scan_now["Eau à prélever"].idxmin()]
         low_f = scan_fut.loc[scan_fut["Eau à prélever"].idxmin()]
         m = st.columns(4)
-        m[0].metric("Meilleur semis pluvial, aujourd'hui", best_n["Date"],
-                    f"rendement {best_n['Rendement pluvial']:.0%}", delta_color="off")
-        m[1].metric("Meilleur semis pluvial, futur", best_f["Date"],
-                    f"rendement {best_f['Rendement pluvial']:.0%}", delta_color="off")
-        m[2].metric("Semis le plus économe en eau, aujourd'hui", low_n["Date"],
-                    f"{low_n['Eau à prélever']:.0f} mm à prélever", delta_color="off")
-        m[3].metric("Semis le plus économe en eau, futur", low_f["Date"],
-                    f"{low_f['Eau à prélever']:.0f} mm à prélever", delta_color="off")
+        m[0].metric("Meilleure date sans irrigation, aujourd'hui", best_n["Date"],
+                    f"récolte {best_n['Rendement pluvial']:.0%}", delta_color="off")
+        m[1].metric("Meilleure date sans irrigation, futur", best_f["Date"],
+                    f"récolte {best_f['Rendement pluvial']:.0%}", delta_color="off")
+        m[2].metric("Date qui économise le plus d'eau, aujourd'hui", low_n["Date"],
+                    f"{low_n['Eau à prélever']:.0f} mm à puiser", delta_color="off")
+        m[3].metric("Date qui économise le plus d'eau, futur", low_f["Date"],
+                    f"{low_f['Eau à prélever']:.0f} mm à puiser", delta_color="off")
         out["sow"] = {"best_now": best_n["Date"], "best_fut": best_f["Date"],
                       "low_now": low_n["Date"], "low_fut": low_f["Date"],
                       "y_now": float(best_n["Rendement pluvial"]),
                       "y_fut": float(best_f["Rendement pluvial"])}
         a, b = st.columns(2)
-        safe(a, chart_sow, scan_now, scan_fut, "Rendement pluvial", "Rendement relatif",
-             "Rendement sans irrigation selon la date de semis", setup.plant_doy)
-        safe(b, chart_sow, scan_now, scan_fut, "Eau à prélever", "mm à prélever",
-             "Eau à prélever selon la date de semis", setup.plant_doy)
-        st.caption("Le trait vertical gris marque votre date de semis. Le calcul utilise la "
-                   "pluie « moyenne » (événements réguliers) : il compare les dates entre elles "
-                   "mais ne dit rien sur le risque d'une année sèche (voir l'onglet Incertitude).")
+        safe(a, chart_sow, scan_now, scan_fut, "Rendement pluvial", "Récolte (1 = maximum)",
+             "Récolte sans irrigation selon la date de semis", setup.plant_doy)
+        safe(b, chart_sow, scan_now, scan_fut, "Eau à prélever", "Eau à puiser (mm)",
+             "Eau à puiser selon la date de semis", setup.plant_doy)
+        explain(st, "chaque point est une date de semis possible. Cherchez les dates où la "
+                    "courbe de récolte est haute et celle de l'eau à puiser est basse. Le trait "
+                    "vertical gris est votre date actuelle. Le calcul utilise une année "
+                    "« moyenne » : voir l'onglet sur l'année sèche pour le risque.")
 
-    # ---------- Sensibilité ----------
-    with tabs[5]:
+    # ---------- Ce qui compte le plus ----------
+    with t_sens:
         sens = _sens(setup, clim, float(d_t), float(d_p))
-        st.write("Effet d'une variation plausible de chaque paramètre, les autres restant "
-                 "fixes, dans le scénario futur choisi. Plus la barre est longue, plus le "
-                 "résultat dépend de ce paramètre.")
+        st.write("On fait varier chaque paramètre un par un (dans une plage réaliste) pour voir "
+                 "lesquels changent le plus le résultat, dans le climat futur choisi.")
         if sens["Amplitude eau"].max() < 1 and sens["Amplitude rend"].max() < 0.005:
-            st.info("Aucune sensibilité visible : la pluie couvre largement les besoins à "
-                    "cette date de semis. Essayez un semis en saison sèche.")
+            st.info("Aucune sensibilité visible : la pluie couvre largement les besoins à cette "
+                    "date de semis. Essayez un semis en saison sèche.")
         a, b = st.columns(2)
-        safe(a, chart_tornado, sens, "eau", "Eau à prélever (irrigation complète)")
-        safe(b, chart_tornado, sens, "rend", "Rendement sans irrigation")
+        safe(a, chart_tornado, sens, "eau", "Ce qui change la quantité d'eau à puiser")
+        safe(b, chart_tornado, sens, "rend", "Ce qui change la récolte sans irrigation")
+        explain(st, "plus une barre est longue, plus ce paramètre pèse sur le résultat. Bleu = "
+                    "valeur basse du paramètre, orange = valeur haute. Concentrez-vous sur les "
+                    "barres les plus longues : ce sont celles qu'il faut mesurer ou piloter "
+                    "avec soin.")
         out["sens"] = sens
-        st.caption("Analyse « un paramètre à la fois » : elle classe les paramètres mais ne "
-                   "capte pas leurs interactions (voir les limites dans Méthodes).")
 
-    # ---------- ETo et validation ----------
-    with tabs[6]:
+    # ---------- Contrôle des calculs ----------
+    with t_check:
         pm_m = np.array([cwr.eto_daily(setup.lat, setup.alt, i,
                                        *[float(x) for x in clim.iloc[i][cwr.COLS[:5]]])
                          for i in range(12)])
@@ -494,20 +728,17 @@ def render(clim, base, fut, inp, setup, d_t, d_p):
         a, b = st.columns(2)
         safe(a, chart_eto_valid, pm_m, pm_d, harg)
         safe(b, chart_eto_scatter, pm_m, harg)
-        met = pd.DataFrame({"PM journalier vs PM mensuel": ag_d,
-                            "Hargreaves-Samani vs PM mensuel": ag_h})
+        explain(st, "pour vérifier que les calculs tiennent la route, on estime l'évaporation de "
+                    "l'air de trois façons. Si les courbes se suivent, les données météo sont "
+                    "plausibles ; un grand écart signale une donnée à revérifier.")
+        met = pd.DataFrame({"Calcul jour par jour comparé au calcul mensuel": ag_d,
+                            "Formule simple (température seule) comparée au calcul mensuel": ag_h})
         st.dataframe(met.style.format("{:.3f}"), width="stretch")
-        st.caption("Le modèle journalier interpole le climat mensuel ; il doit rester très "
-                   "proche du modèle mensuel (contrôle interne). Hargreaves n'utilise que la "
-                   "température : un écart important signale un climat où l'humidité, le vent "
-                   "ou l'insolation jouent beaucoup, et c'est un test de plausibilité des "
-                   "données d'entrée.")
         out["eto_check"] = {"rmse_day": ag_d["RMSE (mm/j)"], "r2_day": ag_d["R²"],
                             "rmse_harg": ag_h["RMSE (mm/j)"], "r2_harg": ag_h["R²"],
                             "bias_harg": ag_h["Biais (mm/j)"]}
 
-    # ---------- Méthodes ----------
-    with tabs[7]:
+    with t_meth:
         render_methods(setup)
 
     out["aridity"] = {"now": (ai_now, cl_now), "fut": (ai_fut, cl_fut)}
