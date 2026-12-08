@@ -6,6 +6,7 @@ from itertools import accumulate
 from fpdf import FPDF
 
 import cwr
+import science
 
 AB = ["Jan", "Fév", "Mar", "Avr", "Mai", "Jun", "Jul", "Aoû", "Sep", "Oct", "Nov", "Déc"]
 C_BASE, C_FUT, C_HEAD = (31, 111, 139), (183, 121, 31), (225, 236, 240)
@@ -18,6 +19,16 @@ def S(t) -> str:
                  ("≈", "~"), ("→", "->"), ("³", "3"), ("²", "2")):
         t = str(t).replace(a, b)
     return t.encode("latin-1", "replace").decode("latin-1")
+
+
+def fh(x):
+    """Nombre au format français (virgule décimale)."""
+    return f"{x:g}".replace(".", ",")
+
+
+def fm(x):
+    """Entier avec espace comme séparateur de milliers."""
+    return f"{x:,.0f}".replace(",", " ")
 
 
 def dfr(d):
@@ -237,6 +248,77 @@ class Report(FPDF):
         self.set_y(ly + 9)
 
 
+def _verdict_box(self, code, title, text):
+    """Encadré coloré : la réponse à « faut-il irriguer ? »."""
+    col = {"non": (200, 230, 201), "parfois": (255, 236, 179), "oui": (187, 222, 251)}[code]
+    edge = {"non": (46, 125, 50), "parfois": (249, 168, 37), "oui": (21, 101, 192)}[code]
+    if self.will_page_break(40):
+        self.add_page()
+    x, y = 10, self.get_y()
+    self.set_fill_color(*col)
+    self.rect(x, y, 190, 30, style="F")
+    self.set_fill_color(*edge)
+    self.rect(x, y, 3, 30, style="F")
+    self.set_xy(x + 6, y + 2)
+    self.set_font("Helvetica", "", 8.5)
+    self.set_text_color(80)
+    self.cell(0, 4, S("Faut-il irriguer cette culture ?"), new_x="LMARGIN", new_y="NEXT")
+    self.set_x(x + 6)
+    self.set_font("Helvetica", "B", 15)
+    self.set_text_color(*edge)
+    self.cell(0, 8, S(title), new_x="LMARGIN", new_y="NEXT")
+    self.set_text_color(0)
+    self.set_x(x + 6)
+    self.set_font("Helvetica", "", 9)
+    self.multi_cell(182, 4.4, S(text), new_x="LMARGIN", new_y="NEXT")
+    self.set_y(y + 33)
+
+
+def _timeline(self, events, stages, total, start, title):
+    """Frise du cycle : 4 stades colorés et un repère numéroté par arrosage."""
+    if self.will_page_break(46):
+        self.add_page()
+    self.set_font("Helvetica", "B", 10)
+    self.cell(0, 6, S(title), new_x="LMARGIN", new_y="NEXT")
+    x0, w, y0 = 10, 190, self.get_y() + 9
+    cols = [(220, 237, 200), (174, 213, 129), (129, 199, 132), (230, 206, 154)]
+    names = ["Levee", "Croissance", "Pleine croissance", "Maturite"]
+    x = x0
+    for i, n in enumerate(stages):
+        wi = w * n / total
+        self.set_fill_color(*cols[i])
+        self.rect(x, y0, wi, 10, style="F")
+        self.set_font("Helvetica", "", 7)
+        self.set_xy(x, y0 + 2.5)
+        self.cell(wi, 4, S(names[i] if wi > 22 else ""), align="C")
+        x += wi
+    n_ev = len(events)
+    self.set_draw_color(31, 111, 139)
+    self.set_fill_color(31, 111, 139)
+    self.set_line_width(0.5)
+    for k, day in enumerate(events, start=1):
+        xe = x0 + w * (day + 0.5) / total
+        self.line(xe, y0 - 6, xe, y0)
+        self.rect(xe - 1, y0 - 8, 2, 2, style="F")
+        if n_ev <= 20:
+            self.set_font("Helvetica", "B", 6.5)
+            self.set_xy(xe - 3, y0 - 13)
+            self.cell(6, 4, str(k), align="C")
+    self.set_line_width(0.2)
+    self.set_draw_color(0)
+    end = start + datetime.timedelta(days=total - 1)
+    self.set_font("Helvetica", "", 8)
+    self.set_xy(x0, y0 + 11)
+    self.cell(60, 4, S(f"Semis : {dfr(start)}"))
+    self.set_xy(x0 + w - 60, y0 + 11)
+    self.cell(60, 4, S(f"Recolte : {dfr(end)}"), align="R")
+    self.set_y(y0 + 17)
+
+
+Report.verdict_box = _verdict_box
+Report.timeline = _timeline
+
+
 def facts(base, fut, inp):
     season = base["ETc (mm)"] > 0
     tb, tf = base[season].sum(), fut[season].sum()
@@ -261,8 +343,98 @@ def cycle_curves(base, fut, inp):
     return days, kcs, ea, ef
 
 
+def plain_first_pages(pdf, inp, adv, start, end):
+    """Page 1 : ce qu'il faut retenir. Page 2 : quand irriguer."""
+    area = adv.get("area_ha", 1.0)
+    v = adv["verdict"]
+    pdf.h1("La réponse en clair")
+    pdf.verdict_box(v["code"], v["title"], v["text"])
+
+    sch = adv["schedule"]["Aujourd'hui"]
+    schf = adv["schedule"]["Futur"]
+    eau, eau_f = adv["eau_now"], adv["eau_fut"]
+    pdf.h1("Ce qu'il faut retenir")
+    pdf.bullet(f"{inp['crop']} semé le {dfr(start)}, récolte vers le {dfr(end)} "
+               f"({sum(inp['stages'])} jours).")
+    if eau < 1:
+        pdf.bullet("Eau à prévoir : aucune, la pluie suffit dans les conditions étudiées.")
+    else:
+        pdf.bullet(f"Eau à prévoir sur tout le cycle : environ {eau:.0f} mm, soit {eau:.0f} litres "
+                   f"par m2 ou {fm(eau * 10)} m3 par hectare.")
+        pdf.bullet(f"Pour votre champ de {fh(area)} hectare(s) : environ {fm(eau * 10 * area)} m3 "
+                   f"d'eau, soit {science.water_equiv(eau * 10 * area).replace('m³', 'm3')}.")
+    if len(sch):
+        itv = adv.get("interval")
+        med = float(sch["Eau à prélever (mm)"].median())
+        rythme = (f"un arrosage tous les {itv:.0f} jours environ, de {med:.0f} litres par m2 chacun"
+                  if itv else f"un seul apport d'environ {med:.0f} litres par m2")
+        pdf.bullet(f"Quand arroser : premier arrosage vers le {dfr(sch['Date'].iloc[0])}, "
+                   f"dernier vers le {dfr(sch['Date'].iloc[-1])}, soit {len(sch)} arrosages "
+                   f"({rythme}).")
+    diff = eau_f - eau
+    if abs(diff) >= 1:
+        pdf.bullet(f"Dans le climat plus chaud étudié, il faudrait {eau_f:.0f} mm "
+                   f"({diff:+.0f} mm) et {len(schf)} arrosages.")
+    else:
+        pdf.bullet("Dans le climat plus chaud étudié, le besoin en eau change peu.")
+    mc = adv.get("mc")
+    if mc is not None and "Chance qu'il faille irriguer" in mc.columns:
+        pn = float(mc.loc["Aujourd'hui", "Chance qu'il faille irriguer"])
+        pdf.bullet(f"Sur {adv.get('n_mc', 300)} années simulées, l'irrigation est nécessaire "
+                   f"dans {pn * 100:.0f} % des cas : une année sèche demandera plus d'eau que l'année "
+                   "moyenne.")
+    pdf.p("Ce sont des estimations. Vérifiez toujours l'humidité réelle du sol avant d'arroser.",
+          9)
+
+    # ---- page 2 : quand irriguer
+    pdf.add_page()
+    pdf.h1("Quand irriguer ? Le calendrier")
+    if len(sch) == 0:
+        pdf.p("Aucun arrosage n'est nécessaire dans les conditions étudiées : la pluie et l'eau "
+              "déjà présente dans le sol suffisent. Surveillez quand même la météo.")
+        return
+    pdf.p(f"Calendrier calculé pour : {adv['sched_label'].lower()}, avec le climat actuel. "
+          "Chaque numéro de la frise correspond à une ligne du tableau.", 9)
+    pdf.timeline([int(d) for d in sch["Jours après semis"]], inp["stages"],
+                 sum(inp["stages"]), start, "Les arrosages sur la durée du cycle")
+    if len(sch) <= 26:
+        rows = [[str(int(r["N°"])), dfr(r["Date"]), r["Stade"],
+                 f"{r['Eau à prélever (mm)']:.0f}", f"{r['m³ par hectare']:.0f}",
+                 f"{r['m³ par hectare'] * area:.0f}"] for _, r in sch.iterrows()]
+        pdf.table(["N°", "Date", "Stade de la culture", "Eau (mm)", "m3 / hectare",
+                   f"m3 pour {fh(area)} ha"], rows, [12, 30, 70, 24, 26, 28], 8.5)
+    else:
+        per = adv["periods"]["Aujourd'hui"]
+        per = per[per["Eau à prélever (mm)"] > 0.5]
+        pdf.p(f"Les arrosages sont très fréquents ({len(sch)} au total, en petites doses). "
+              "Le tableau donne l'eau à apporter par tranche de 10 jours.", 9)
+        rows = [[f"{r['Debut'].day}/{r['Debut'].month} au {r['Fin'].day}/{r['Fin'].month}",
+                 f"{r['Eau à prélever (mm)']:.0f}", f"{r['Eau à prélever (mm)'] * 10:.0f}",
+                 f"{r['Eau à prélever (mm)'] * 10 * area:.0f}"] for _, r in per.iterrows()]
+        pdf.table(["Période", "Eau (mm)", "m3 / hectare", f"m3 pour {fh(area)} ha"], rows,
+                  [60, 40, 45, 45], 8.5)
+    pdf.set_font("Helvetica", "", 8.5)
+    pdf.p("Eau (mm) = litres par m2. 1 mm = 10 m3 par hectare. 1 m3 = 1 000 litres = 50 bidons "
+          "de 20 litres.", 8.5)
+    itv = adv.get("interval")
+    dose = float(sch["Eau à prélever (mm)"].median())
+    pdf.h1("Règles simples à retenir")
+    if itv:
+        pdf.bullet(f"En pleine saison, arrosez environ tous les {itv:.0f} jours, avec {dose:.0f} "
+                   "litres par m2 à chaque fois.")
+    else:
+        pdf.bullet(f"Un seul apport d'environ {dose:.0f} litres par m2 suffit.")
+    pdf.bullet("Si une grosse pluie tombe (plus de 10 mm), repoussez l'arrosage de quelques jours.")
+    pdf.bullet("Avant d'arroser, vérifiez avec les doigts : si la terre est encore fraiche à "
+               "10 cm de profondeur, attendez.")
+    pdf.bullet("Arrosez de préférence tôt le matin ou en fin de journée pour limiter les pertes "
+               "par évaporation.")
+    pdf.bullet("La période la plus importante est la pleine croissance (floraison et "
+               "remplissage) : ne manquez pas d'eau à ce moment.")
+
+
 def fmt_ind(label, v):
-    if "Rendement" in label or "ETa / ETc" in label:
+    if "Récolte" in label or "Rendement" in label or "Part du besoin" in label or "ETa / ETc" in label:
         return f"{float(v):.0%}"
     if "Jours" in label:
         return f"{float(v):.0f}"
@@ -272,7 +444,9 @@ def fmt_ind(label, v):
 def advanced_pages(pdf, adv, ct):
     """Pages « analyse avancée » : synthèse, incertitude, semis, sensibilité, courbes du sol."""
     pdf.add_page()
-    pdf.h1("Analyse avancée")
+    pdf.h1("Annexe technique : analyse détaillée")
+    pdf.p("Cette partie s'adresse aux spécialistes. Elle n'est pas nécessaire pour appliquer le "
+          "calendrier d'irrigation.", 9)
     pdf.p(f"Modèle journalier du bilan d'eau du sol (FAO-56). Stratégie étudiée : "
           f"{adv['label']}. Semis le {adv['start']}.")
     ai = adv.get("aridity")
@@ -287,8 +461,9 @@ def advanced_pages(pdf, adv, ct):
     mc = adv.get("mc")
     if mc is not None:
         pdf.h1("Incertitude (Monte-Carlo)")
-        pdf.p(f"{adv.get('n_mc', 300)} simulations par scénario (pluie, ETo et Kc incertains). "
-              "P10 = une année sur dix plus favorable ; P90 = une année sur dix plus défavorable.")
+        pdf.p(f"{adv.get('n_mc', 300)} années simulées par climat (pluie, évaporation et plante "
+              "incertaines). Année favorable = une année sur dix est meilleure ; année "
+              "défavorable = une année sur dix est pire.")
         rows = []
         for sc_name in mc.index:
             r = mc.loc[sc_name]
@@ -296,9 +471,10 @@ def advanced_pages(pdf, adv, ct):
                          f"{r.iloc[0]:.0f} / {r.iloc[1]:.0f} / {r.iloc[2]:.0f}",
                          f"{r.iloc[3]:.0%} / {r.iloc[4]:.0%} / {r.iloc[5]:.0%}",
                          f"{r.iloc[6]:.0%}", f"{r.iloc[7]:.0%}"])
-        pdf.table(["Scénario", "Eau à prélever P10/P50/P90 (mm)",
-                   "Rdt pluvial P10/P50/P90", "Prob. d'irriguer", "Prob. perte > 10 %"],
-                  rows, [28, 52, 50, 30, 30], 7.5)
+        pdf.table(["Climat", "Eau à puiser (mm) : favorable / moyenne / défavorable",
+                   "Récolte sans irrigation : fav. / moy. / défav.", "Chance d'irriguer",
+                   "Chance de perdre > 10 %"],
+                  rows, [24, 62, 54, 25, 25], 7)
 
     sow = adv.get("sow")
     if sow:
@@ -416,7 +592,13 @@ def build_pdf(inp, clim, base, fut, adv=None) -> bytes:
 
     season, tb, tf, start, end = facts(base, fut, inp)
     gb, gf = tb["Besoin brut (mm)"], tf["Besoin brut (mm)"]
-    pdf.h1("En résumé")
+    if adv and adv.get("verdict") is not None:
+        try:
+            plain_first_pages(pdf, inp, adv, start, end)
+            pdf.add_page()
+        except Exception as e:  # le rapport de base reste disponible
+            pdf.p(f"La réponse en clair n'a pas pu être ajoutée : {e}", 9)
+    pdf.h1("Les chiffres clés (méthode mois par mois)")
     pdf.box([
         f"Culture : {inp['crop']}, semée le {dfr(start)}, récolte vers le {dfr(end)}.",
         f"Eau consommée par la culture : environ {tb['ETc (mm)']:.0f} mm sur le cycle.",
@@ -426,12 +608,12 @@ def build_pdf(inp, clim, base, fut, adv=None) -> bytes:
         f"({round(gf) * 10} m3 par hectare).",
         "Repère : 1 mm d'eau = 1 litre par m2 = 10 m3 par hectare."])
 
-    pdf.h1("Quand faut-il irriguer ?")
+    pdf.h1("Mois par mois : quand la pluie ne suffit pas")
     for lab, d in (("Aujourd'hui", base), ("Futur", fut)):
         pdf.strip(lab, list(zip(d["ETc (mm)"], d["Besoin net (mm)"])))
     pdf.legend()
 
-    pdf.h1("Ce que disent les chiffres")
+    pdf.h1("Ce que disent les chiffres, en mots simples")
     paras, tips = interpret(base, fut, inp)
     for t in paras:
         pdf.p(t)
@@ -440,7 +622,7 @@ def build_pdf(inp, clim, base, fut, adv=None) -> bytes:
         pdf.bullet(t)
 
     pdf.add_page()
-    pdf.h1("Les graphiques")
+    pdf.h1("Les graphiques : comment les lire")
     pdf.bars("Eau à apporter par irrigation (mm par mois)",
              "Plus la barre est haute, plus il manque d'eau ce mois-là après la pluie. "
              "Une barre absente signifie que la pluie suffit.",
