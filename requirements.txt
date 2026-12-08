@@ -1,4 +1,7 @@
 streamlit>=1.50
 pandas>=2.0
-streamlit-geolocation>=0.0.10
-fpdf2>=2.7.9
+numpy>=1.24
+altair>=5
+fpdf2>=2.7
+requests
+streamlit-geolocation
